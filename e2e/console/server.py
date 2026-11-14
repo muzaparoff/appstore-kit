@@ -313,6 +313,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.bugs_index(ctx)
         if path.startswith("/bugs/"):
             return self.bugs_get(ctx, [unquote(p) for p in path.split("/")[2:]])
+        m = re.match(r"^/projects/([^/]+)/builds$", path)
+        if m:
+            name = unquote(m.group(1))
+            if not self.has_release(name):
+                return self.not_found()
+            return self.page(200, pages.builds_page(ctx, name))
+        m = re.match(r"^/builds/([^/]+)/steps/([a-z]+)\.log$", path)
+        if m:
+            return self.build_log(unquote(m.group(1)), m.group(2))
         m = re.match(r"^/projects/([^/]+)$", path)
         if m:
             name = unquote(m.group(1))
@@ -344,6 +353,21 @@ class Handler(BaseHTTPRequestHandler):
         if not api and rest == "/junit":
             return self.page(200, pages.junit_page(ctx, run))
         return self.not_found()
+
+    def has_release(self, name):
+        """A registered project whose app.yml has a release: block."""
+        return self.known_project(name) and bool(cli.projects_or_empty()[0].get(name, {}).get("release"))
+
+    def build_log(self, rid, phase):
+        m = data.REL_RE.match(rid)
+        path = data.build_log(m.group(1), rid, phase) if m else None
+        if not path or not self.has_release(m.group(1)):
+            return self.not_found()
+        with open(path, "rb") as f:
+            f.seek(max(0, path.stat().st_size - data.LOG_MAX))
+            body = f.read()
+        self.send(200, body, "text/plain; charset=utf-8",
+                  {"Cache-Control": "no-cache", "Content-Security-Policy": "sandbox; default-src 'none'"})
 
     def known_project(self, name):
         """A name from the registry (`e2e projects`): never a path, never an option."""

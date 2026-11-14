@@ -467,6 +467,32 @@ die("unknown command " + cmd)
 '''
 
 
+def make_builds(home, project="camipack"):
+    """Build folders (RELEASE-PLAN.md) for the Builds page: one passed, one
+    failed export, one dry run. Not part of make(): projects without a
+    release: block must keep showing nothing new."""
+    home = Path(home)
+    base = home / project / "releases"
+    spec = (("passed", "export_presets.cfg", False, ["export", "archive"]),
+            ("failed", None, False, ["export"]), ("passed", None, True, ["export", "archive"]))
+    for n, (status, _, dry, logs) in enumerate(spec, 1):
+        rid = "%s-rel-%d" % (project, n)
+        d = base / rid
+        write_json(d / "request.json", {"release": rid, "project": project, "type": "build", "version": "0.1.0",
+                                        "commit": "79907d%d" % n, "requested_by": "cli", "dry_run": dry})
+        rep = {"release": rid, "project": project, "type": "build", "status": status, "phase": "done" if status == "passed" else "export",
+               "commit": "79907d%d" % n, "version": "0.1.0", "signed": False, "dry_run": dry,
+               "finished": iso(now()), "gate": {"suites": ["unit"], "run": "%s-%d" % (project, 1), "status": "passed"},
+               "steps": [], "failures": [], "artifacts": {}}
+        write_json(d / "state.json", dict(rep, pid=1))
+        write_json(d / "report.json", rep)
+        for ph in logs:
+            (d / "steps").mkdir(exist_ok=True)
+            (d / "steps" / (ph + ".log")).write_text("%s log for %s <script>x</script>\n" % (ph, rid))
+        append(base.parent / "releases.ndjson", {"release": rid, "status": status})
+        lock_down(d)
+
+
 def make(home):
     home = Path(home)
     if home.exists():

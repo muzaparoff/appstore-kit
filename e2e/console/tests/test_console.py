@@ -70,6 +70,8 @@ class ConsoleCase(unittest.TestCase):
         os.environ.pop("E2E_CONSOLE_DRY_RUN", None)
         cls.patch = mock.patch.object(cli.subprocess, "run", side_effect=fake_cli)
         cls.run_mock = cls.patch.start()
+        dev_fixtures.make_builds(cls.home, "camipack")
+        dev_fixtures.make_builds(cls.home, "babylogly")
         cls.cfg = server.Config("op", "s3cret-test")
         cls.srv = server.make_server("127.0.0.1", 0, cls.cfg)
         cls.base = "http://127.0.0.1:%d" % cls.srv.server_address[1]
@@ -526,6 +528,57 @@ class ConsoleCase(unittest.TestCase):
         after = self.req("/triage")[1].decode()
         self.assertIn('href="/bugs/%s/%s">%s</a>' % (project, card["id"], card["id"]), after)
         self.assertEqual(after.count("data-filebug="), page.count("data-filebug=") - 1)
+
+
+    # -- builds page (read-only; only for projects with a release: block)
+
+    def with_release(self):
+        patch = mock.patch.dict(dev_fixtures.PROJECTS["camipack"], {"release": {"engine": "godot"}})
+        patch.start()
+        self.addCleanup(patch.stop)
+        cli.clear_cache()
+
+    def test_builds_page_lists_builds_and_links_logs(self):
+        self.with_release()
+        code, body, _ = self.req("/projects/camipack/builds")
+        text = body.decode()
+        self.assertEqual(code, 200)
+        for want in ("camipack-rel-1", "camipack-rel-2", "camipack-rel-3", "79907d1", "0.1.0", "dry run",
+                     "/builds/camipack-rel-1/steps/export.log", "/builds/camipack-rel-1/steps/archive.log",
+                     "/runs/camipack-1/report"):
+            self.assertIn(want, text)
+        self.assertLess(text.index("camipack-rel-3"), text.index("camipack-rel-1"), "newest first")
+        self.assertNotIn("data-start", text)
+        self.assertNotIn("<form method=\"post\"", text.split("<main")[1])
+        self.assertIn("/projects/camipack/builds", self.req("/projects/camipack")[1].decode())
+
+    def test_logs_are_plain_text_and_sandboxed(self):
+        self.with_release()
+        code, body, hdr = self.req("/builds/camipack-rel-1/steps/export.log")
+        self.assertEqual(code, 200)
+        self.assertIn(b"<script>x</script>", body)  # shown as text, never as markup
+        self.assertTrue(hdr["Content-Type"].startswith("text/plain"))
+        self.assertIn("sandbox", hdr.get_all("Content-Security-Policy")[-1])
+        for bad in ("/builds/camipack-rel-1/steps/gate.log", "/builds/camipack-rel-1/steps/..%2freport.json",
+                    "/builds/camipack-rel-9/steps/export.log", "/builds/..%2f..%2fprojects/steps/export.log",
+                    "/builds/camipack-rel-1/steps/export.json"):
+            self.assertEqual(self.req(bad)[0], 404, bad)
+        self.assertEqual(self.req("/builds/camipack-rel-1/steps/export.log", auth=None)[0], 401)
+
+    def test_project_without_release_block_shows_nothing_new(self):
+        cli.clear_cache()
+        self.assertEqual(self.req("/projects/camipack/builds")[0], 404)
+        self.assertEqual(self.req("/builds/camipack-rel-1/steps/export.log")[0], 404)
+        self.assertEqual(self.req("/projects/babylogly/builds")[0], 404)
+        self.assertNotIn("/builds", self.req("/projects/camipack")[1].decode())
+        self.assertNotIn("/builds", self.req("/")[1].decode())
+
+    def test_phone_may_read_and_nothing_starts(self):
+        self.with_release()
+        self.assertEqual(self.req("/projects/camipack/builds", ua=IPHONE)[0], 200)
+        for path in ("/api/builds", "/api/projects/camipack/build"):
+            self.assertEqual(self.req(path, "POST", {})[0], 404, path)
+        self.assertEqual(self.acting_calls(), [])
 
 
 class ConfigTests(unittest.TestCase):

@@ -322,6 +322,8 @@ def project_page(ctx, name):
     lrows = "".join('<tr><td><a href="/runs/%s">%s</a></td><td>%s</td><td>%s</td><td></td></tr>' % (
         u(r["run"]), h(r["run"]), status_pill(r), h(r.get("phase", ""))) for r in live)
     btn = ('<button class="b" data-open="run-%s">Run…</button>' % h(name)) if not ctx["viewer"] and p.get("suites") else ""
+    if p.get("release"):  # only projects with a release: block get the link
+        btn = '<a class="b sec" href="/projects/%s/builds">Builds</a> %s' % (u(name), btn)
     if p.get("error"):
         err = "app.yml: %s" % p["error"]
     body = """<div class="mh"><h3>%s%s</h3>%s</div>%s
@@ -332,6 +334,34 @@ def project_page(ctx, name):
         lrows, "".join(hrows) or ('' if lrows else '<tr><td colspan="4" class="muted">No finished runs.</td></tr>'),
         "" if ctx["viewer"] or not p.get("suites") else run_dialog(ctx, name, p))
     return layout(ctx, name, body, "p:" + name, {"page": "project"})
+
+
+# ---------------------------------------------------------------- builds
+
+def build_status_pill(b):
+    if b.get("stale"):
+        return pill("process gone", "bad")
+    return pill(b.get("status", "?"), {"passed": "good", "failed": "bad", "error": "bad",
+                                       "stopped": "warn"}.get(b.get("status"), "live"))
+
+
+def builds_page(ctx, name):
+    """Read-only: no button here starts or stops anything."""
+    rows = []
+    for b in data.list_builds(name):
+        logs = ['<a href="/runs/%s/report">gate</a>' % u(b["gate_run"])] if b.get("gate_run") else []
+        logs += ['<a href="/builds/%s/steps/%s.log">%s</a>' % (u(b["release"]), u(ph), h(ph)) for ph in b["logs"]]
+        rows.append("<tr><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            h(b["release"]), " " + pill("dry run") if b["dry_run"] else "", build_status_pill(b),
+            h(b["phase"] or ""), h(b["commit"] or "–"), h(b["version"] or "–"),
+            "yes" if b["signed"] else "no", " · ".join(logs) or '<span class="muted">–</span>'))
+    body = ('<div class="mh"><h3>%s%s builds</h3><a class="b sec" href="/projects/%s">Project</a></div>'
+            '<div class="tbl"><table><tr><th>Build</th><th>Status</th><th>Phase</th><th>Commit</th>'
+            '<th>Version</th><th>Signed</th><th>Logs</th></tr>%s</table></div>'
+            '<p class="muted small">Unsigned builds only: gate, export, archive. Nothing is uploaded.</p>') % (
+        icon(name), h(name), u(name),
+        "".join(rows) or '<tr><td colspan="7" class="muted">No builds yet.</td></tr>')
+    return layout(ctx, "%s builds" % name, body, "p:" + name, {"page": "builds"})
 
 
 # ---------------------------------------------------------------- runs

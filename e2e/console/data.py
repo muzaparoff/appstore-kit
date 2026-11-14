@@ -72,6 +72,66 @@ def run_dir(run_id):
     return real
 
 
+REL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})-rel-(\d{1,9})$")
+BUILD_LOGS = ("export", "archive")
+LOG_MAX = 1024 * 1024
+
+
+def build_dir(project, rid):
+    """Folder of one build, or None. Never leaves $E2E_HOME."""
+    m = REL_RE.match(rid or "")
+    if not m or m.group(1) != project or ".." in rid or not NAME_RE.match(project):
+        return None
+    root = home().resolve()
+    try:
+        real = (root / project / "releases" / rid).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return real if root in real.parents and real.is_dir() else None
+
+
+def list_builds(project, limit=100):
+    """Newest first: what the Builds page shows. Reads the folders only."""
+    out = []
+    try:
+        names = [p.name for p in (home() / project / "releases").iterdir() if REL_RE.match(p.name)]
+    except OSError:
+        return out
+    names = [n for n in names if REL_RE.match(n).group(1) == project]
+    names.sort(key=lambda n: int(REL_RE.match(n).group(2)), reverse=True)
+    for rid in names[:limit]:
+        d = build_dir(project, rid)
+        if not d:
+            continue
+        req = read_json(d / "request.json", {}) or {}
+        rep = read_json(d / "report.json")
+        src = rep or read_json(d / "state.json", {}) or {}
+        pid = src.get("pid")
+        logs = [ph for ph in BUILD_LOGS if (d / "steps" / (ph + ".log")).is_file()]
+        out.append({
+            "release": rid, "status": src.get("status", "queued"), "phase": src.get("phase"),
+            "commit": src.get("commit") or req.get("commit"), "version": src.get("version") or req.get("version"),
+            "signed": bool(src.get("signed", False)), "dry_run": bool(req.get("dry_run")),
+            "finished": src.get("finished"), "requested_by": req.get("requested_by"),
+            "gate_run": (src.get("gate") or {}).get("run") if rep else None,
+            "logs": logs, "final": rep is not None,
+            "stale": rep is None and src.get("status") not in TERMINAL and isinstance(pid, int) and not pid_alive(pid),
+        })
+    return out
+
+
+def build_log(project, rid, phase):
+    """(path, size) of a step log, or None."""
+    d = build_dir(project, rid)
+    if not d or phase not in BUILD_LOGS:
+        return None
+    try:
+        real = (d / "steps" / (phase + ".log")).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return real if d in real.parents and real.is_file() else None
+
+
 def project_names():
     root = home()
     names = set()

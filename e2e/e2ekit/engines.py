@@ -72,6 +72,11 @@ class RealBackend(object):
     def build(self, app, run_dir, timeout, on_line=None):
         return build.build(app, os.path.join(run_dir, "build.log"), timeout, on_line)
 
+    def release_step(self, phase, cmd, log_path, timeout, cwd, outputs):
+        """One external step of a build (godot export, xcodebuild archive).
+        `outputs` is for the dry-run twin only."""
+        return proc.run(cmd, timeout=timeout, log_path=log_path, cwd=cwd, keep_out=False)
+
     def prepare_golden(self, app):
         return sims.ensure_golden(app["device"], app["runtime"])
 
@@ -97,6 +102,9 @@ class RealBackend(object):
 
     def kill_all(self):
         proc.kill_all()
+
+    def rearm(self):
+        pass
 
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
         if flow["engine"] == "godot":  # a plain subprocess: no simulator, video or screenshot

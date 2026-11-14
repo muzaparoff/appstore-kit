@@ -60,6 +60,35 @@ def estimate(app, suites, only=None):
             "build_s": int(build_s)}
 
 
+def in_thread(fn, args, is_stopping, kill):
+    """Run a blocking call off the calling thread; `kill()` fires while a stop
+    is pending, so the call ends and the caller sees the stop flag."""
+    box = {}
+
+    def target():
+        try:
+            box["value"] = fn(*args)
+        except BaseException as e:
+            box["error"] = e
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    while t.is_alive():
+        if is_stopping():
+            kill()
+        t.join(0.2)
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+class HeldLock(object):
+    """Stands in for a project lock somebody else already holds (a build's
+    gate run): release is the owner's business, not the run's."""
+
+    def release(self):
+        pass
+
+
 class Run(object):
     """Owns state.json / events.ndjson for one run."""
 
@@ -166,22 +195,7 @@ class Run(object):
 
     def _in_thread(self, fn, *args):
         """Run a blocking step off the main thread so a stop can interrupt it."""
-        box = {}
-
-        def target():
-            try:
-                box["value"] = fn(*args)
-            except BaseException as e:
-                box["error"] = e
-        t = threading.Thread(target=target, daemon=True)
-        t.start()
-        while t.is_alive():
-            if self.stopping:
-                self.backend.kill_all()
-            t.join(0.2)
-        if "error" in box:
-            raise box["error"]
-        return box.get("value")
+        return in_thread(fn, args, lambda: self.stopping, self.backend.kill_all)
 
     def _ticker(self, done):
         # ~1 fps live screenshots, plus a heartbeat so elapsed_s moves.
@@ -418,25 +432,29 @@ class Run(object):
         store.save_quarantine(self.project, q)
 
 
-def create(app, suites, backend, requested_by, mode="scripted", flows=None, source=None):
+def create(app, suites, backend, requested_by, mode="scripted", flows=None, source=None,
+           held_lock=None, disk_gb=None):
     """Steps 1–2 plus request.json: validate, disk, project lock, run folder.
 
     Returns a Run ready to execute(); the caller may fork first (--detach),
     the project lock is inherited by the child. `flows` narrows the run to
     those flow ids; `source` is the folder of a `--from` run, already loaded
-    into `app`.
+    into `app`. `held_lock` is a project lock the caller already holds (a build
+    running its gate); `disk_gb` lowers the free-disk bar for runs that need no
+    simulator.
     """
     if mode != "scripted":
         raise RunError("unknown mode %r (only: scripted)" % mode)
     disk = backend.machine().get("disk_free_gb")
-    if disk is not None and disk < config.DISK_FREE_GB:
-        raise RunError("only %.1f GB disk free; need %d GB to start a run" % (disk, config.DISK_FREE_GB))
+    need = disk_gb or config.DISK_FREE_GB
+    if disk is not None and disk < need:
+        raise RunError("only %.1f GB disk free; need %d GB to start a run" % (disk, need))
     known = [f["id"] for s in suites for f in config.list_flows(app, s)]  # fail before taking anything
     unknown = [f for f in flows or [] if f not in known]
     if unknown:
         raise RunError("unknown flow(s) %s; have: %s" % (", ".join(unknown), ", ".join(known)))
-    plock = locks.project_lock(app["project"])
-    if not plock.try_acquire("run"):
+    plock = held_lock or locks.project_lock(app["project"])
+    if held_lock is None and not plock.try_acquire("run"):
         raise RunError("%s already has a run in progress" % app["project"])
     try:
         run_id = store.next_run_id(app["project"])
@@ -449,7 +467,8 @@ def create(app, suites, backend, requested_by, mode="scripted", flows=None, sour
         store.atomic_write_json(os.path.join(rdir, "request.json"), request)
         return Run(app, suites, run_id, backend, plock, request)
     except BaseException:
-        plock.release()
+        if held_lock is None:
+            plock.release()
         raise
 
 

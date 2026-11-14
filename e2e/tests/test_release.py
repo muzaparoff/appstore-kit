@@ -80,6 +80,7 @@ done
 if [ "$E2E_T_ARCHIVE" = fail ]; then echo "error: no signing"; exit 65; fi
 mkdir -p "$out/Products/Applications/Eldmark.app"
 echo plist > "$out/Products/Applications/Eldmark.app/Info.plist"
+echo bin > "$out/Products/Applications/Eldmark.app/Eldmark"; chmod 755 "$out/Products/Applications/Eldmark.app/Eldmark"
 echo "** ARCHIVE SUCCEEDED **"
 """
 
@@ -463,6 +464,11 @@ class BuildReal(ReleaseCase):
                      "-archivePath %s" % os.path.join(self.rel_path(rid, "artifacts", "Eldmark.xcarchive")),
                      "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO archive"):
             self.assertIn(part, log)
+        binary = self.rel_path(rid, "artifacts", "Eldmark.xcarchive", "Products", "Applications",
+                               "Eldmark.app", "Eldmark")
+        self.assertEqual(stat.S_IMODE(os.stat(binary).st_mode), 0o555)  # read-only, still executable
+        self.assertEqual(stat.S_IMODE(os.stat(self.rel_path(rid, "report.json")).st_mode), 0o444)
+        self.assertEqual(rep["artifacts"]["archive"]["app"], "Eldmark.app")
         # nothing was written into the app repo, apart from git's own files
         self.assertEqual(subprocess.run(["git", "-C", self.repo, "status", "--porcelain"],
                                         capture_output=True, text=True).stdout.strip(), "")

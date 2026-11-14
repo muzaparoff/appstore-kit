@@ -12,6 +12,8 @@ import threading
 import time
 import zlib
 
+from . import proc
+
 COLORS = [(52, 168, 83), (66, 133, 244), (251, 188, 5)]
 
 
@@ -69,6 +71,28 @@ class FakeBackend(object):
         self._sleep(min(self.build_s, timeout))
         return {"app": "/dry-run/%s.app" % app["scheme"], "xctestrun": "/dry-run/x.xctestrun"}
 
+    def release_step(self, phase, cmd, log_path, timeout, cwd, outputs):
+        """A build step without godot or xcodebuild. E2E_FAKE_BUILD_FAIL=<phase>
+        fails it (exit 65, ERROR lines in the log); E2E_FAKE_BUILD_SLOW=<phase>
+        hangs until the timeout or a stop; any other phase takes build_s."""
+        with open(log_path, "a") as f:
+            f.write("dry-run: %s\n$ %s\n" % (phase, " ".join(cmd)))
+        if os.environ.get("E2E_FAKE_BUILD_SLOW") == phase:
+            stopped = self._stop.wait(timeout)
+            return proc.Result(-15 if stopped else None, "", not stopped, stopped)
+        self._sleep(min(self.build_s, timeout))
+        if self._stop.is_set():
+            return proc.Result(-15, "", False, True)
+        if os.environ.get("E2E_FAKE_BUILD_FAIL") == phase:
+            with open(log_path, "a") as f:
+                f.write("ERROR: dry-run failure in %s\n" % phase)
+            return proc.Result(65, "", False, False)
+        for path, data in outputs.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return proc.Result(0, "", False, False)
+
     def prepare_golden(self, app):
         return "FAKE-GOLDEN"
 
@@ -89,6 +113,10 @@ class FakeBackend(object):
 
     def kill_all(self):
         self._stop.set()
+
+    def rearm(self):
+        """A finished gate run called kill_all; the build that owns this backend goes on."""
+        self._stop.clear()
 
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
         name = flow["id"].rsplit("/", 1)[-1]

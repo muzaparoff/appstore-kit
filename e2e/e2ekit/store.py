@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -163,7 +164,9 @@ def make_read_only(path):
         for f in files:
             p = os.path.join(root, f)
             if not os.path.islink(p):
-                os.chmod(p, 0o444)
+                # Keep the execute bit: a build's .xcarchive holds binaries.
+                # Plain 0644 files still become 0444, as before.
+                os.chmod(p, stat.S_IMODE(os.lstat(p).st_mode) & 0o555)
         for d in dirs:
             p = os.path.join(root, d)
             if not os.path.islink(p):
@@ -251,19 +254,80 @@ def prune(project, keep):
     return doomed
 
 
+def _check_hash(path, expected):
+    if not os.path.exists(path):
+        return "missing"
+    return "ok" if sha256_file(path) == expected else "tampered"
+
+
 def verify(project):
     """[{run, status: ok|tampered|missing}] for every history line."""
     out = []
     for h in read_ndjson(os.path.join(project_dir(project), "history.ndjson")):
         rid = h.get("run")
         path = os.path.join(runs_dir(project), str(rid), "report.json")
-        if not os.path.exists(path):
-            status = "missing"
-        elif sha256_file(path) == h.get("sha256"):
-            status = "ok"
-        else:
-            status = "tampered"
-        out.append({"run": rid, "status": status})
+        out.append({"run": rid, "status": _check_hash(path, h.get("sha256"))})
+    return out
+
+
+# --- releases (build runs) -------------------------------------------------
+# Same shape as runs, in their own tree: <project>/releases/<project>-rel-<n>/.
+# Test runs never see them, so the bug board's checks read only real test runs.
+
+REL_RE = re.compile(r"^(.+)-rel-(\d+)$")
+
+
+def release_project_of(rid):
+    m = REL_RE.match(str(rid))
+    if not m:
+        raise ValueError("bad release id %r" % rid)
+    return m.group(1)
+
+
+def is_release_id(rid):
+    return bool(REL_RE.match(str(rid)))
+
+
+def releases_dir(project):
+    return os.path.join(project_dir(project), "releases")
+
+
+def release_dir(rid):
+    return os.path.join(releases_dir(release_project_of(rid)), rid)
+
+
+def releases_log(project):
+    return os.path.join(project_dir(project), "releases.ndjson")
+
+
+def release_ids(project):
+    """Release ids of a project, oldest first."""
+    try:
+        names = os.listdir(releases_dir(project))
+    except OSError:
+        return []
+    ids = [n for n in names if is_release_id(n) and release_project_of(n) == project]
+    return sorted(ids, key=lambda r: int(REL_RE.match(r).group(2)))
+
+
+def next_release_id(project):
+    # Caller holds the project lock. History lines count too: pruning a folder
+    # must never let a number be handed out twice.
+    nums = [int(REL_RE.match(r).group(2)) for r in release_ids(project)]
+    for h in read_ndjson(releases_log(project)):
+        m = REL_RE.match(str(h.get("release", "")))
+        if m:
+            nums.append(int(m.group(2)))
+    return "%s-rel-%d" % (project, max(nums or [0]) + 1)
+
+
+def verify_releases(project):
+    """[{release, status}] for every releases.ndjson line."""
+    out = []
+    for h in read_ndjson(releases_log(project)):
+        rid = h.get("release")
+        path = os.path.join(releases_dir(project), str(rid), "report.json")
+        out.append({"release": rid, "status": _check_hash(path, h.get("sha256"))})
     return out
 
 

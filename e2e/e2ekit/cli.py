@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from . import bugs, build, config, lifecycle, locks, machine, store
+from . import bugs, build, config, lifecycle, locks, machine, release, store
 
 
 class CliError(Exception):
@@ -94,6 +94,8 @@ def cmd_projects(args):
                               for n, s in app["suites"].items()]
             item["limits"] = app["limits"]
             item["device"] = app["device"]
+            if app["release"]:
+                item["release"] = app["release"]
         except config.ConfigError as e:
             item["error"] = str(e)
         hist = store.read_ndjson(os.path.join(store.project_dir(entry["name"]), "history.ndjson"))
@@ -171,7 +173,7 @@ def cmd_plan(args):
     return 0
 
 
-def _detach(run, args):
+def _detach(run, args, key="run"):
     r, w = os.pipe()
     pid = os.fork()
     if pid == 0:
@@ -198,7 +200,7 @@ def _detach(run, args):
     os.close(w)
     os.read(r, 1)  # state.json carries the child's pid before we answer
     os.close(r)
-    emit(args, {"run": run.id, "pid": pid, "detached": True}, run.id)
+    emit(args, {key: run.id, "pid": pid, "detached": True}, run.id)
     return 0
 
 
@@ -244,13 +246,70 @@ def cmd_run(args):
     return 0 if status == "passed" else 1
 
 
+def cmd_build(args):
+    app = load_from(args.project, args.source) if args.source else load_registered(args.project)
+    backend = make_backend(args.dry_run)
+    rel = release.create(app, backend, args.by, source=app["repo"] if args.source else None)
+    if args.detach:
+        return _detach(rel, args, key="release")
+    if not args.json:
+        print(rel.id, file=sys.stderr)
+    status = rel.execute()
+    emit(args, {"release": rel.id, "status": status, "version": rel.version, "signed": False},
+         "%s %s %s unsigned" % (rel.id, status, rel.version))
+    return 0 if status == "passed" else 1
+
+
+def _build_line(b):
+    return "%-18s %-8s %-9s %-8s %-9s %s%s" % (
+        b["release"], b["status"], b["phase"] or "-", b["commit"] or "-", b["version"] or "-",
+        "signed" if b["signed"] else "unsigned", "  (dry run)" if b["dry_run"] else "")
+
+
+def cmd_builds(args):
+    if not store.find_project(args.project):
+        raise CliError("unknown project %r (register it with: e2e add <repo>)" % args.project)
+    rows = release.list_builds(args.project)
+    emit(args, rows, "\n".join(_build_line(b) for b in rows) or "no builds")
+    return 0
+
+
+def cmd_build_report(args):
+    rdir = store.release_dir(args.release) if store.is_release_id(args.release) else None
+    rep = store.read_json(os.path.join(rdir, "report.json")) if rdir else None
+    final = rep is not None
+    if rep is None and rdir:
+        rep = store.read_json(os.path.join(rdir, "state.json"))
+    if rep is None:
+        raise CliError("no build %s" % args.release)
+    lines = ["%s %s%s %s %s" % (rep["release"], rep["status"], "" if final else " (in progress)",
+                               rep.get("version"), "unsigned" if not rep.get("signed") else "signed")]
+    for st in rep.get("steps", []):
+        lines.append("  %-8s %-8s %ss" % (st["phase"], st["status"], st.get("duration_s")))
+    for f in rep.get("failures", []):
+        lines.append("  %s %s: %s" % (f["kind"], f["phase"], f.get("message")))
+        for ln in (f.get("log_tail") or "").splitlines()[-10:]:
+            lines.append("    | " + ln)
+    arch = (rep.get("artifacts") or {}).get("archive")
+    if arch:
+        lines.append("  archive %s (%.1f MB)" % (arch["path"], arch["size_bytes"] / 1e6))
+    emit(args, dict(rep, final=final), "\n".join(lines))
+    return 0
+
+
 def _counts_text(c):
     return " ".join("%s=%s" % (k, c.get(k, 0)) for k in
                     ("total", "passed", "failed", "flaky", "skipped"))
 
 
+def _state_path(rid):
+    if store.is_release_id(rid):  # a build; test runs never end in -rel-<n>
+        return os.path.join(store.release_dir(rid), "state.json")
+    return os.path.join(store.run_dir(rid), "state.json")
+
+
 def _signal_run(rid):
-    st = store.read_json(os.path.join(store.run_dir(rid), "state.json"))
+    st = store.read_json(_state_path(rid))
     if not st:
         raise CliError("no run %s" % rid)
     if st.get("status") in store.TERMINAL:
@@ -268,7 +327,7 @@ def _signal_run(rid):
 
 def cmd_stop(args):
     if args.all:
-        rids = [r["run"] for r in active_runs()]
+        rids = [r["run"] for r in active_runs()] + [b["release"] for b in release.active_builds()]
     elif args.run:
         rids = [args.run]
     else:
@@ -277,9 +336,9 @@ def cmd_stop(args):
     deadline = time.time() + args.wait
     for res in results:
         while res["signalled"] and time.time() < deadline:
-            st = store.read_json(os.path.join(store.run_dir(res["run"]), "state.json")) or {}
+            st = store.read_json(_state_path(res["run"])) or {}
             if st.get("status") in store.TERMINAL and os.path.exists(
-                    os.path.join(store.run_dir(res["run"]), "report.json")):
+                    os.path.join(os.path.dirname(_state_path(res["run"])), "report.json")):
                 res["status"] = st["status"]
                 break
             time.sleep(0.2)
@@ -289,6 +348,12 @@ def cmd_stop(args):
 
 
 def cmd_status(args):
+    if args.run and store.is_release_id(args.run):
+        st = store.read_json(_state_path(args.run))
+        if not st:
+            raise CliError("no build %s" % args.run)
+        emit(args, st, "%s build %s (%s) %ds" % (st["release"], st["status"], st["phase"], st.get("elapsed_s", 0)))
+        return 0
     if args.run:
         st = store.read_json(os.path.join(store.run_dir(args.run), "state.json"))
         if not st:
@@ -299,12 +364,19 @@ def cmd_status(args):
     gauges = machine.gauges()
     gauges.update(locks.slot_usage())
     runs = active_runs()
+    builds = release.active_builds()
+    for b in builds:
+        b["alive"] = pid_is_engine(b.get("pid"))
     data = {"machine": gauges, "runs": runs}
+    if builds:
+        data["builds"] = builds
     lines = ["RAM free %s GB, disk free %s GB, sims %d/%d, build %s" % (
         gauges["ram_free_gb"], gauges["disk_free_gb"], len(gauges["sims_busy"]), gauges["sims_cap"],
         "busy" if gauges["build_busy"] else "free")]
     for r in runs:
         lines.append("%s %s (%s)%s" % (r["run"], r["status"], r["phase"], "" if r["alive"] else " DEAD"))
+    for b in builds:
+        lines.append("%s build %s (%s)%s" % (b["release"], b["status"], b["phase"], "" if b["alive"] else " DEAD"))
     emit(args, data, "\n".join(lines))
     return 0
 
@@ -335,8 +407,10 @@ def cmd_verify(args):
     for p in names:
         for r in store.verify(p):
             results.append(dict(r, project=p))
+        for r in store.verify_releases(p):
+            results.append(dict(r, project=p))
     bad = [r for r in results if r["status"] == "tampered"]
-    emit(args, results, "\n".join("%s %s" % (r["run"], r["status"]) for r in results)
+    emit(args, results, "\n".join("%s %s" % (r.get("run") or r.get("release"), r["status"]) for r in results)
          or "no finished runs")
     return 1 if bad else 0
 
@@ -462,6 +536,9 @@ def cmd_brief(args):
         item = {"name": n, "freeze": board["freeze"], "bugs": board["counts"],
                 "needs_owner": [{"id": c["id"], "title": c["title"], "kind": c["kind"], "suggest": c["suggest"]}
                                 for c in board["bugs"] if c["state"] == "found"]}
+        last = next((b for b in release.list_builds(n) if not b["dry_run"] and b["final"]), None)
+        if last:
+            item["last_build"] = last
         if not args.line:
             item["suites"] = _last_per_suite(n)
         projects.append(item)
@@ -486,6 +563,10 @@ def cmd_brief(args):
         for c in p["needs_owner"]:
             lines.append("  needs the owner: %s %s%s" % (
                 c["id"], c["title"], " (suggested %s)" % c["suggest"] if c["suggest"] else ""))
+        b = p.get("last_build")
+        if b:
+            lines.append("  last build: %s %s %s %s %s" % (
+                b["release"], b["status"], b["version"], "signed" if b["signed"] else "unsigned", b["commit"] or "-"))
         for s, r in p["suites"].items():
             lines.append("  %-12s %-7s %s%s" % (s, r["status"], r["run"],
                                                "  " + ", ".join(r["failed"][:3]) if r["failed"] else ""))
@@ -660,6 +741,7 @@ def _bug_parser(sub):
 def cmd_clean(args):
     from . import sims
     active = {r["run"] for r in active_runs() if r["alive"]}
+    active_builds_alive = {b["release"] for b in release.active_builds() if pid_is_engine(b.get("pid"))}
     golden = sims.golden_udids()
     deleted = []
     for d in sims.devices():
@@ -680,6 +762,9 @@ def cmd_clean(args):
                 closed.append(rid)
             elif store.remove_from_read_only(os.path.join(store.run_dir(rid), "live")):
                 closed.append(rid + " (live/)")
+        for rid in store.release_ids(p):
+            if release.finalize_dead(rid) if rid not in active_builds_alive else False:
+                closed.append(rid)
     stale = locks.clean_stale()
     data = {"sims_deleted": deleted, "runs_closed": closed, "locks_removed": stale}
     emit(args, data, "deleted sims: %s\nclosed: %s\nlocks: %s" % (
@@ -727,6 +812,20 @@ def parser():
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--detach", action="store_true")
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("build", help="gate, export and archive a project's release (unsigned, no upload)")
+    s.add_argument("project")
+    s.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="build from another checkout (worktree) of the project's repository")
+    s.add_argument("--by", default="cli", choices=["console", "cli", "claude"])
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--detach", action="store_true")
+    s.set_defaults(fn=cmd_build)
+    s = sub.add_parser("builds")
+    s.add_argument("project")
+    s.set_defaults(fn=cmd_builds)
+    s = sub.add_parser("build-report")
+    s.add_argument("release")
+    s.set_defaults(fn=cmd_build_report)
     s = sub.add_parser("stop")
     s.add_argument("run", nargs="?")
     s.add_argument("--all", action="store_true")

@@ -151,8 +151,8 @@ Distribution certificate and profile.
   after sign, signing slot after upload.
 - **altool key**: found through `API_PRIVATE_KEYS_DIR` pointing at the key's
   own folder; nothing copied.
-- **"Passed"** for a release also needs `internalBuildState` READY_FOR_BETA_TESTING
-  (internal group) and, per group that needed a call, that the group lists the build.
+- **"Passed"** for a release also needs `internalBuildState` READY_FOR_BETA_TESTING or
+  IN_BETA_TESTING (the latter is what the real app shows once a tester has the build; internal group) and, per group that needed a call, that the group lists the build.
 - **Open, unproven**: whether the launchd console service can sign (below).
 
 Unproven: signing under the launchd service. The hand spike and the real

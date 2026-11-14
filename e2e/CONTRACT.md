@@ -256,8 +256,8 @@ all: an internal group with `hasAccessToAllBuilds` is counted attached with no
 call; others get POST `/v1/betaGroups/<id>/relationships/builds`; 409, or 422
 on an internal group, counts as already attached; any other status fails).
 `passed` only when the build is VALID, compliance is answered, internal
-testers' `internalBuildState` is READY_FOR_BETA_TESTING (when an internal group
-is targeted) and every group that needed a call lists the build. `--no-upload`
+testers' `internalBuildState` is READY_FOR_BETA_TESTING or IN_BETA_TESTING (when an
+internal group is targeted) and every group that needed a call lists the build. `--no-upload`
 stops after validate and ends `passed` with `"uploaded": false`; it spends no
 number. Each finished phase is in `state.json` (`done`, `progress`) before the
 next starts.

@@ -40,6 +40,9 @@ PLANS = {
 BUILD_PHASES = ("export", "archive", "sign")      # hold build.lock
 SIGNING_PHASES = ("archive", "sign", "validate", "upload")  # hold signing.lock (signed modes)
 TYPE_OF = {"build": "build", "signed": "build", "release": "release", "attach": "attach"}
+# buildBetaDetail.internalBuildState values that mean internal testers can install
+# (IN_BETA_TESTING is what the real app showed once a tester had the build).
+INTERNAL_OK = ("READY_FOR_BETA_TESTING", "IN_BETA_TESTING")
 RETRIES = 2                                       # network / Apple 5xx: tries after the first
 # A build needs room for an export plus an archive, not for simulators.
 BUILD_DISK_FREE_GB = 5
@@ -518,11 +521,26 @@ class Release(object):
         self.state["build_number"] = number
         self.save()
 
+    def _check_export_bundle_id(self):
+        """The exported project must carry app.yml's bundle id, or the
+        provisioning profile will not match (preset application/bundle_identifier)."""
+        try:
+            with open(os.path.join(self.target, "project.pbxproj"), errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return
+        found = set(re.findall(r"PRODUCT_BUNDLE_IDENTIFIER = ([^;\s]+);", text))
+        if found and found != {self.rel["bundle_id"]}:
+            raise PhaseFail("failed", "the export's bundle id is %s but app.yml says %s: fix "
+                            "application/bundle_identifier in the %r preset" % (
+                                ", ".join(sorted(found)), self.rel["bundle_id"], self.rel["preset"]))
+
     def _archive_signed(self):
         phase = "archive"
         self._phase_start(phase)
         t0 = time.time()
         try:
+            self._check_export_bundle_id()
             sha = self._resolve_identity()
             self._choose_number()
         except PhaseFail as e:
@@ -812,7 +830,7 @@ class Release(object):
                     "GET", "/v1/builds/%s/buildBetaDetail" % bid))
                 state = ((det.get("data") or {}).get("attributes") or {}).get("internalBuildState")
                 self.progress["internal_state"] = state
-                if st != 200 or state != "READY_FOR_BETA_TESTING":
+                if st != 200 or state not in INTERNAL_OK:
                     raise PhaseFail("apple", "internal testers cannot see build %s yet (state %s)" % (
                         fresh["version"], state))
             for g in targets:
@@ -867,6 +885,7 @@ class Release(object):
             self.failures.append({"phase": phase, "kind": "failed", "log_tail": tail(log),
                                   "message": "cannot start %s: %s" % (os.path.basename(cmd[0]), e)})
             return False
+        asc.scrub_file(log)  # xcodebuild echoes the signing hash: keep only its last 6
         if self.stopping:
             self._phase_end(phase, "stopped", t0, rel_log)
             return False

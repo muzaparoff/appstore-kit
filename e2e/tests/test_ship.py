@@ -679,6 +679,10 @@ class ReleaseDry(ShipCase):
         self.assertEqual(out["status"], "failed")
         self.assertIn("does not list build", self.report(out["release"])["failures"][0]["message"])
 
+    def test_a_build_testers_already_run_counts_as_visible(self):
+        self.apple(internal_state="IN_BETA_TESTING")  # what the real app reports once installed
+        self.assertEqual(self.release()[1]["status"], "passed")
+
     def test_not_passed_until_internal_testers_can_see_it(self):
         self.apple(internal_state="IN_BETA_REVIEW")
         code, out = self.release()
@@ -998,6 +1002,16 @@ echo bin > "$app/Eldmark"
 echo "** ARCHIVE SUCCEEDED **"
 """
 
+FAKE_GODOT_BUNDLE = """#!/bin/sh
+case "$*" in
+  *--export-release*)
+    for last; do :; done
+    mkdir -p "$last" && echo "PRODUCT_BUNDLE_IDENTIFIER = app.eldmark.game;" > "$last/project.pbxproj"
+    exit 0 ;;
+esac
+echo "unit ok"
+"""
+
 FAKE_SECURITY = """#!/bin/sh
 cat <<EOF
   1) A1B2C3D4E5F60718293A4B5C6D7E8F9012345678 "Apple Distribution: Fake Studio (83HPSY452Y)"
@@ -1065,6 +1079,17 @@ class SignedReal(ShipCase):
         self.assertNotIn(SHA, log)
         self.assertIn("Authority=Apple Distribution: Fake Studio (83HPSY452Y)", log)
         self.assertGreater(rep["artifacts"]["ipa"]["size_bytes"], 0)
+
+    def test_export_with_another_bundle_id_is_refused_before_signing(self):
+        fake = FAKE_GODOT_BUNDLE
+        script(os.path.join(self.tmp, "bin", "godot"), fake)
+        code, out = self.build("--signed", env=self.env)
+        self.assertEqual(code, 1)
+        fail = self.report(out["release"])["failures"][0]
+        self.assertEqual(fail["phase"], "archive")
+        self.assertIn("app.eldmark.game", fail["message"])
+        self.assertIn("application/bundle_identifier", fail["message"])
+        self.assertFalse(os.path.exists(self.rel_path(out["release"], "steps", "archive.log")))
 
     def test_archive_that_ignored_the_version_override_is_refused(self):
         code, out = self.build("--signed", env=dict(self.env, E2E_T_WRONG_BUILD="99"))

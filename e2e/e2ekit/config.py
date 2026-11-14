@@ -20,7 +20,8 @@ QUARANTINE_AFTER = 3
 RAM_FREE_GB = 3.0
 DISK_FREE_GB = 12.0
 
-ENGINES = ("maestro", "xcuitest")
+ENGINES = ("maestro", "xcuitest", "godot")
+KINDS = ("ios", "godot")
 # simctl privacy services an app.yml may grant; anything else is a typo.
 PERMISSIONS = (
     "all", "calendar", "contacts-limited", "contacts", "location",
@@ -103,17 +104,33 @@ def _xcuitest_tests(value, suite):
 def validate_app(data, repo):
     if not isinstance(data, dict):
         raise ConfigError("app.yml: must be a mapping")
-    for key in ("project", "scheme", "bundle_id", "device", "suites"):
+    for key in ("project", "suites"):
         if not data.get(key):
             raise ConfigError("app.yml: missing %s" % key)
     project = str(data["project"])
     if not NAME_RE.match(project):
         raise ConfigError("app.yml: project must be lowercase letters, digits, - or _")
-    if bool(data.get("xcodeproj")) == bool(data.get("workspace")):
-        raise ConfigError("app.yml: set exactly one of xcodeproj / workspace")
-    device = str(data["device"])
-    if not device.startswith("iPhone"):
-        raise ConfigError("app.yml: device must be an iPhone, got %r" % device)
+    if not isinstance(data["suites"], dict):
+        raise ConfigError("app.yml: suites must be a mapping")
+    kind = str(data.get("kind") or "")
+    if kind and kind not in KINDS:
+        raise ConfigError("app.yml: kind must be one of %s" % ", ".join(KINDS))
+    # Xcode, a bundle id and a simulator are needed only when some suite is not a
+    # godot suite. A project of godot suites alone has none of them.
+    needs_xcode = any(isinstance(s, dict) and s.get("engine") != "godot"
+                      for s in data["suites"].values())
+    if kind == "godot" and needs_xcode:
+        raise ConfigError("app.yml: kind godot takes only suites with engine: godot")
+    device = None
+    if needs_xcode:
+        for key in ("scheme", "bundle_id", "device"):
+            if not data.get(key):
+                raise ConfigError("app.yml: missing %s" % key)
+        if bool(data.get("xcodeproj")) == bool(data.get("workspace")):
+            raise ConfigError("app.yml: set exactly one of xcodeproj / workspace")
+        device = str(data["device"])
+        if not device.startswith("iPhone"):
+            raise ConfigError("app.yml: device must be an iPhone, got %r" % device)
 
     seams = data.get("seams") or {}
     if not isinstance(seams, dict):
@@ -127,8 +144,6 @@ def validate_app(data, repo):
 
     limits, hits = clamp_limits(data.get("limits"))
 
-    if not isinstance(data["suites"], dict):
-        raise ConfigError("app.yml: suites must be a mapping")
     suites = {}
     for name, s in data["suites"].items():
         name = str(name)
@@ -141,6 +156,11 @@ def validate_app(data, repo):
             if not s.get("flows"):
                 raise ConfigError("suite %s: maestro needs flows: <dir>" % name)
             suite["flows"] = str(s["flows"])
+        elif s["engine"] == "godot":
+            if bool(s.get("script")) == bool(s.get("flows")):
+                raise ConfigError("suite %s: godot needs exactly one of script: <file.gd> "
+                                  "or flows: <dir of .tscn scenes>" % name)
+            suite["script" if s.get("script") else "flows"] = str(s.get("script") or s["flows"])
         else:
             suite["tests"] = _xcuitest_tests(s.get("tests") or [], name)
             if not suite["tests"]:
@@ -156,10 +176,12 @@ def validate_app(data, repo):
     return {
         "project": project,
         "repo": os.path.abspath(repo),
+        "kind": kind or ("ios" if needs_xcode else "godot"),
+        "needs_xcode": needs_xcode,
         "xcodeproj": data.get("xcodeproj"),
         "workspace": data.get("workspace"),
-        "scheme": str(data["scheme"]),
-        "bundle_id": str(data["bundle_id"]),
+        "scheme": str(data["scheme"]) if needs_xcode else None,
+        "bundle_id": str(data["bundle_id"]) if needs_xcode else None,
         "device": device,
         "runtime": str(data.get("runtime") or "latest"),
         "seams": seams,
@@ -213,6 +235,26 @@ def list_flows(app, suite_name):
                 continue
             flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
                           "engine": "maestro", "path": os.path.join(root, fn)})
+    elif suite["engine"] == "godot":
+        if "script" in suite:
+            stem = os.path.splitext(os.path.basename(suite["script"]))[0]
+            if not os.path.isfile(os.path.join(app["repo"], suite["script"])):
+                raise ConfigError("suite %s: no script %s" % (suite_name, suite["script"]))
+            flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
+                          "engine": "godot", "script": suite["script"]})
+        else:
+            root = os.path.join(app["repo"], suite["flows"])
+            if not os.path.isdir(root):
+                raise ConfigError("suite %s: no flows dir %s" % (suite_name, root))
+            for fn in sorted(os.listdir(root)):
+                stem, ext = os.path.splitext(fn)
+                if ext != ".tscn":
+                    continue
+                if not re.match(r"^[A-Za-z0-9_.-]+$", stem):
+                    raise ConfigError("suite %s: scene name %r: use letters, digits, _ . -" % (suite_name, fn))
+                flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
+                              "engine": "godot",
+                              "scene": "res://%s/%s" % (suite["flows"].strip("/"), fn)})
     else:
         for t in suite["tests"]:
             flows.append({"id": "%s/%s" % (suite_name, t["name"]), "suite": suite_name,

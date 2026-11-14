@@ -7,6 +7,7 @@ scheduler never knows which one it drives.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -14,6 +15,7 @@ from . import build, machine, proc, sims
 
 MAESTRO_HOME = os.path.expanduser("~/.maestro/bin")
 CRASH_RE = re.compile(r"crash", re.I)
+GODOT_FALLBACK = "/opt/homebrew/bin/godot"  # launchd has no Homebrew PATH
 
 
 def java_home():
@@ -97,6 +99,8 @@ class RealBackend(object):
         proc.kill_all()
 
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
+        if flow["engine"] == "godot":  # a plain subprocess: no simulator, video or screenshot
+            return self._godot(app, flow, outdir, timeout, on_step)
         video = os.path.join(outdir, "video.mp4")
         rec = sims.record_video(udid, video)
         try:
@@ -111,6 +115,32 @@ class RealBackend(object):
         elif os.path.exists(video):
             os.unlink(video)  # passing videos are never looked at; save the disk
         return res
+
+    def _godot(self, app, flow, outdir, timeout, on_step):
+        """Passes on exit 0, fails on any other code, times out at the flow limit."""
+        exe = shutil.which("godot") or GODOT_FALLBACK
+        cmd = [exe, "--headless", "--path", app["repo"]]
+        if "script" in flow:
+            cmd += ["-s", flow["script"]]
+        else:
+            cmd += ["--fixed-fps", "60", flow["scene"]]
+
+        def line(text):
+            if text.strip():
+                on_step(text.strip()[:200])
+
+        try:
+            r = proc.run(cmd, timeout=timeout, log_path=os.path.join(outdir, "log.txt"),
+                         on_line=line, cwd=app["repo"])
+        except OSError as e:
+            return {"status": "failed", "message": "cannot start godot: %s" % e, "crash": None}
+        if r.timed_out:
+            return {"status": "timeout", "message": "flow exceeded %ds" % timeout, "crash": None}
+        if r.code == 0:
+            return {"status": "passed", "message": None, "crash": None}
+        lines = [l.strip() for l in r.out.splitlines() if l.strip()]
+        msg = " | ".join(lines[-3:]) or "godot exited %s" % r.code
+        return {"status": "failed", "message": msg[-500:], "crash": None}
 
     def _maestro(self, app, flow, udid, outdir, timeout, on_step, limits):
         if self._env is None:

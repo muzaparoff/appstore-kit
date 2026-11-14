@@ -34,7 +34,7 @@ Add `--json` to any command for data instead of text. The full contract is
 
 ## A bug card, start to Done
 
-1. Found: `e2e bug add <project> --title … --do … --see … --want … [--kind lag] [--flow suite/flow] [--suggest P1|P2|P3] --by <agent>`.
+1. Found: `e2e bug add <project> --title … --do … --see … --want … [--kind bug|lag|task] [--team <team>] [--flow suite/flow] [--suggest P1|P2|P3] --by <agent>`.
    Then tell the owner in chat, short: what you do, what you see, what should
    happen, suggested priority. Nothing moves until the owner approves.
 2. POC: `bug claim`, `bug move --to poc`. Write a flow that fails for this
@@ -47,6 +47,16 @@ Add `--json` to any command for data instead of text. The full contract is
    whole-suite run. Another agent adds `bug review`.
 5. Done: `e2e bug verify <project> B-<n>`. It is the only way to Done and
    prints each check that is missing. No agent and no move can set Done.
+
+A `--kind task` card is planned feature work, not a defect: it never counts
+for the design freeze and `bug verify` does not ask for a red run first (all
+other checks stay). `--team design|dev|qa|…` is a routing label: filter with
+`bug list <project> --team <team>`; changing only the team does not send the
+card back to POC.
+
+Godot projects (`kind: godot`, suites with `engine: godot`) run their tests as
+plain headless processes: no build, no simulator. Same commands: `e2e run
+<project> --flow unit/run_all …`. A flow passes on exit code 0.
 
 If the owner edits your card it goes back to POC: read it, `bug ack`, then
 carry on. While any real card is open the design freeze is on: no new feature

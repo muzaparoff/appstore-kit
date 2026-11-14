@@ -163,7 +163,7 @@ def cmd_plan(args):
     suites = config.pick_suites(app, args.suite)
     est = lifecycle.estimate(app, suites)
     data = dict(est, project=app["project"], suites=suites,
-                needs_build=not build.has_cache(app["project"]),
+                needs_build=app["needs_xcode"] and not build.has_cache(app["project"]),
                 limits=app["limits"])
     emit(args, data, "%s %s: ~%ds, %d flows on %d sim(s), %s" % (
         app["project"], ",".join(suites), est["estimate_s"], est["flows"], est["sims"],
@@ -508,6 +508,10 @@ def _bug_fields(args, names):
             continue
         if n in caps:
             v = v.strip()[:caps[n]]
+        elif n == "team":
+            v = v.strip().lower()
+            if v and not bugs.TEAM_RE.match(v):
+                raise CliError("--team is a short lowercase word like design, dev, qa (not %r)" % v)
         elif n == "flow":
             v = v.strip()
             if not bugs.FLOW_RE.match(v):
@@ -521,7 +525,8 @@ def _bug_fields(args, names):
 
 
 def _card_text(c):
-    lines = ["%s  %-10s %-3s %-3s %s" % (c["id"], c["state"], c["priority"] or "-", c["kind"], c["title"])]
+    lines = ["%s  %-10s %-3s %-4s %s%s" % (c["id"], c["state"], c["priority"] or "-", c["kind"], c["title"],
+                                         "  [%s]" % c["team"] if c.get("team") else "")]
     for label, key in (("do", "do"), ("see", "see"), ("want", "want"), ("proof", "proof"),
                        ("done when", "done_when"), ("rejected", "reason")):
         if c.get(key):
@@ -547,9 +552,9 @@ def cmd_bug(args):
         bad = [s for s in states if s not in bugs.STATES]
         if bad:
             raise CliError("unknown state(s) %s (have: %s)" % (", ".join(bad), ", ".join(bugs.STATES)))
-        data = bugs.board(project, states)
-        rows = ["%-5s %-10s %-3s %-3s %-10s %s" % (
-            c["id"], c["state"], c["priority"] or "-", c["kind"], c["agent"] or "-", c["title"])
+        data = bugs.board(project, states, args.team)
+        rows = ["%-5s %-10s %-3s %-4s %-8s %-10s %s" % (
+            c["id"], c["state"], c["priority"] or "-", c["kind"], c["team"] or "-", c["agent"] or "-", c["title"])
             for c in data["bugs"]]
         emit(args, data, "\n".join(
             ["%s  design freeze: %s  %s" % (project, "ON" if data["freeze"] else "off", " ".join(
@@ -566,10 +571,10 @@ def cmd_bug(args):
         emit(args, bugs.public(card, project), _card_text(bugs.public(card, project)))
         return 0 if ok else 1
     fields = {
-        "add": ("title", "kind", "do", "see", "want", "proof", "flow", "run", "suggest"),
+        "add": ("title", "kind", "do", "see", "want", "proof", "flow", "run", "suggest", "team"),
         "approve": ("priority",), "reject": ("reason",), "move": ("to", "branch"),
         "note": ("text",), "measure": ("value", "unit", "run"), "review": ("text",),
-        "edit": bugs.EDITABLE,
+        "edit": bugs.EDITABLE + ("team",),
     }.get(act, ())
     event = _bug_fields(args, fields)
     if act == "add":
@@ -615,6 +620,7 @@ def _bug_parser(sub):
         s.add_argument("--want", help="what you want to see")
         s.add_argument("--proof", help="where the evidence is")
         s.add_argument("--flow", help="the test that catches it: suite/flow")
+        s.add_argument("--team", help="who works on it: design, dev, qa… (edit: empty clears)")
 
     s = cmd("add", bug=False)
     card_fields(s, True)
@@ -645,7 +651,9 @@ def _bug_parser(sub):
     s.add_argument("--no", action="store_true", help="the check failed")
     s.add_argument("--text")
     cmd("verify", by=False)
-    cmd("list", bug=False, by=False).add_argument("--state", help="found,open,…")
+    s = cmd("list", bug=False, by=False)
+    s.add_argument("--state", help="found,open,…")
+    s.add_argument("--team", help="only this team's cards")
     cmd("show", by=False)
 
 

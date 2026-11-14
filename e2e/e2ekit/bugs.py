@@ -15,11 +15,14 @@ from . import locks, store
 
 STATES = ("found", "open", "poc", "inprogress", "testing", "done", "rejected")
 PRIORITIES = ("P1", "P2", "P3")
-KINDS = ("bug", "lag")
+KINDS = ("bug", "lag", "task")  # task: planned feature work, not a defect
 VIAS = ("chat", "console", "phone")
 OWNER = "owner"
 OWNER_TYPES = ("approve", "reject", "reopen")
 EDITABLE = ("title", "do", "see", "want", "proof", "priority", "flow", "done_when", "limit", "limit_unit")
+# Routing label only: changing it is not a change of the work, so it neither bumps
+# `rev` nor sends a card back to poc.
+TEAM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 BROKEN = ("failed", "timeout", "crashed")
 RAN = ("passed", "flaky") + BROKEN
 GREEN_RUNS = 3
@@ -77,7 +80,7 @@ def fold(lines):
         if kind == "add":
             cards[bug] = {
                 "id": bug, "state": "found", "title": e.get("title", ""), "kind": e.get("kind", "bug"),
-                "priority": None, "suggest": e.get("suggest"), "dry_run": bool(e.get("dry_run")),
+                "priority": None, "suggest": e.get("suggest"), "team": e.get("team") or None, "dry_run": bool(e.get("dry_run")),
                 "do": e.get("do", ""), "see": e.get("see", ""), "want": e.get("want", ""),
                 "proof": e.get("proof", ""), "flow": e.get("flow"), "run": e.get("run"),
                 "done_when": None, "limit": None, "limit_unit": None,
@@ -116,6 +119,10 @@ def fold(lines):
         elif kind == "note":
             c["note"] = {"ts": e.get("ts"), "by": by, "text": e.get("text", "")}
         elif kind == "edit":
+            if "team" in e:
+                c["team"] = e["team"] or None
+            if not any(k in e for k in EDITABLE):
+                continue
             for k in EDITABLE:
                 if k in e:
                     c[k] = e[k]
@@ -145,7 +152,8 @@ def read(project):
 
 def freeze(cards):
     """Design freeze: on while any real card is not finished."""
-    return any(not c["dry_run"] and c["state"] not in ("done", "rejected") for c in cards.values())
+    return any(not c["dry_run"] and c["kind"] != "task" and c["state"] not in ("done", "rejected")
+               for c in cards.values())
 
 
 def public(card, project=None, history=False):
@@ -158,12 +166,13 @@ def public(card, project=None, history=False):
     return out
 
 
-def board(project, states=None):
+def board(project, states=None, team=None):
     cards = read(project)
     counts = collections.OrderedDict((s, 0) for s in STATES)
     for c in cards.values():
         counts[c["state"]] += 1
-    rows = [public(c, project) for c in cards.values() if not states or c["state"] in states]
+    rows = [public(c, project) for c in cards.values()
+            if (not states or c["state"] in states) and (not team or c["team"] == team)]
     rows.sort(key=lambda c: (STATES.index(c["state"]), c["priority"] or c["suggest"] or "P9",
                              int(c["id"][2:])))
     return {"project": project, "freeze": freeze(cards), "counts": counts, "bugs": rows}
@@ -226,7 +235,7 @@ def _check(event, cards):
     elif kind == "edit":
         if state in ("done", "rejected"):
             raise BugError("%s is %s; reopen it first" % (bug, state))
-        if not any(k in event for k in EDITABLE):
+        if not any(k in event for k in EDITABLE + ("team",)):
             raise BugError("nothing to change")
         if "priority" in event and by != OWNER:
             raise BugError("only the owner sets the priority")
@@ -347,14 +356,15 @@ def checks(project, card):
         add("state", False, "%s is %s; only a bug in testing can be verified" % (card["id"], card["state"]))
         return out
 
-    red = None
-    for req, rep in _runs(project, card["dry_run"]):
-        f = _flow(rep, flow)
-        if f and f.get("status") in BROKEN:
-            red = rep["run"]
-            break
-    add("red", red, "%s failed in %s" % (flow, red) if red
-        else "no run has %s failing: the bug was never caught by a test" % flow)
+    if card["kind"] != "task":  # a task adds something new: no failing test came first
+        red = None
+        for req, rep in _runs(project, card["dry_run"]):
+            f = _flow(rep, flow)
+            if f and f.get("status") in BROKEN:
+                red = rep["run"]
+                break
+        add("red", red, "%s failed in %s" % (flow, red) if red
+            else "no run has %s failing: the bug was never caught by a test" % flow)
 
     green = _green(project, card)
     good = len(green) == GREEN_RUNS and all(_passed_first_try(r) for r in green)

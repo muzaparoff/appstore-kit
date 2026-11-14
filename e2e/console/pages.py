@@ -649,6 +649,8 @@ def bug_actions(c):
 
 def bug_who(c):
     bits = [h(c.get("kind") or "bug")]
+    if c.get("team"):
+        bits.append("team %s" % h(c["team"]))
     if c.get("by"):
         bits.append("by %s" % h(c["by"]))
     if c.get("run"):

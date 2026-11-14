@@ -227,3 +227,41 @@ class Done(BugCase):
         self.assertFalse(self.verify()[2]["limit"])
         self.ok("measure", "demo", "B-1", "--value", "240", "--by", "fixer-1")
         self.assertTrue(self.verify()[2]["limit"])
+
+
+class TeamsAndTasks(BugCase):
+    def test_team_on_add_edit_list_and_no_bounce(self):
+        card = self.ok("add", "demo", *CARD, "--by", "lead", "--team", "Design")
+        self.assertEqual(card["team"], "design")
+        self.assertIsNone(self.ok("add", "demo", *CARD, "--by", "lead")["team"])
+        self.ok("approve", "demo", "B-1", "--priority", "P1", "--by", "owner")
+        self.ok("move", "demo", "B-1", "--to", "poc", "--by", "fixer-1")
+        self.ok("edit", "demo", "B-1", "--flow", "trips/07-day-map-open", "--done-when", "x", "--by", "fixer-1")
+        self.ok("move", "demo", "B-1", "--to", "inprogress", "--by", "fixer-1")
+        card = self.ok("edit", "demo", "B-1", "--team", "qa", "--by", "owner", "--via", "console")
+        self.assertEqual((card["team"], card["state"], card["rev"], card["acked"]), ("qa", "inprogress", 2, 2))
+        card = self.ok("edit", "demo", "B-1", "--team", "", "--by", "owner")
+        self.assertIsNone(card["team"])
+        self.ok("edit", "demo", "B-1", "--team", "dev", "--by", "owner")
+        code, out = self.bug("list", "demo", "--team", "dev")
+        self.assertEqual([c["id"] for c in out["bugs"]], ["B-1"])
+        self.assertEqual(self.bug("list", "demo", "--team", "qa")[1]["bugs"], [])
+        self.assertEqual(self.bug("list", "demo")[1]["counts"]["found"], 1)
+        self.assertIn("[dev]", self.cli("bug", "show", "demo", "B-1").stdout)
+        self.assertIn("dev", self.cli("bug", "list", "demo", "--team", "dev").stdout)
+        self.refused("--team is a short", "edit", "demo", "B-1", "--team", "not a team!", "--by", "owner")
+
+    def test_task_does_not_freeze_and_verify_skips_red(self):
+        card = self.ok("add", "demo", *CARD, "--by", "lead", "--kind", "task", "--flow", "trips/07-day-map-open")
+        self.assertEqual(card["kind"], "task")
+        self.assertFalse(self.bug("list", "demo")[1]["freeze"])
+        self.ok("approve", "demo", "B-1", "--priority", "P2", "--by", "owner")
+        self.ok("move", "demo", "B-1", "--to", "poc", "--by", "fixer-1")
+        self.ok("edit", "demo", "B-1", "--done-when", "trips/07 passes", "--by", "fixer-1")
+        self.ok("move", "demo", "B-1", "--to", "inprogress", "--by", "fixer-1")
+        self.ok("move", "demo", "B-1", "--to", "testing", "--branch", "main", "--by", "fixer-1")
+        code, card = self.bug("verify", "demo", "B-1")
+        names = [c["name"] for c in card["last_verify"]["checks"]]
+        self.assertEqual((code, names), (1, ["green", "suite", "review", "rev"]))
+        self.ok("add", "demo", *CARD, "--by", "lead")  # a bug still freezes
+        self.assertTrue(self.bug("list", "demo")[1]["freeze"])

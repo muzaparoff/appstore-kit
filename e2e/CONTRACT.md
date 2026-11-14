@@ -108,6 +108,31 @@ suites:
   paywall: {engine: xcuitest, tests: [CamipackUITests/PaywallTests], budget: 8m}
 limits: {sims: 2, flow: 4m, suite: 25m, run: 90m, retries: 1}
 ```
+### Godot projects
+
+A project whose suites all use `engine: godot` needs none of `xcodeproj`,
+`workspace`, `scheme`, `bundle_id`, `device` (they are required as before as
+soon as one suite is maestro or xcuitest). `kind: godot` is optional and, when
+set, refuses non-godot suites.
+```yaml
+project: eldmark
+kind: godot
+suites:
+  unit: {engine: godot, script: tests/unit/run_all.gd, budget: 2m}  # one flow: unit/run_all
+  play: {engine: godot, flows: tests/e2e, budget: 30m}              # one flow per *.tscn: play/<name>
+```
+A godot suite has exactly one of `script:` (run as `godot --headless --path
+<repo> -s <script>`) or `flows:` (each `*.tscn` in the folder is a flow, run
+as `godot --headless --path <repo> --fixed-fps 60 res://<dir>/<name>.tscn`).
+A flow passes when the process exits 0, fails on any other code, and times
+out at the flow limit; the process group is killed on timeout or stop. Per
+flow: `log.txt` (stdout+stderr), failure message = last three non-empty
+lines. Retries and flow/suite limits apply as for other engines. A run of
+godot suites only takes no build lock and no simulator slot and runs flows one
+at a time; its state has `sims: []`. `--flow`, `--from` and `--dry-run`
+(outcomes by name, as below) work as usual. In a mixed project godot flows go
+through the same scheduler, on a simulator worker, without video.
+
 Maestro flows get seams as env: `-e SEAM_RESET="-e2e.reset"` etc., and
 `APP_ID=<bundle_id>`.
 
@@ -180,14 +205,14 @@ the owner's word arrived: `chat | console | phone`. `by` is a short name:
 
 | type | written by | fields | effect |
 |---|---|---|---|
-| `add` | `bug add` | `title, kind (bug\|lag), do, see, want, proof, flow?, run?, suggest? (P1\|P2\|P3), dry_run?` | new card, state `found`; `dry_run` is also set when `run` is a `--dry-run` run |
+| `add` | `bug add` | `title, kind (bug\|lag\|task), do, see, want, proof, flow?, run?, suggest? (P1\|P2\|P3), team?, dry_run?` | new card, state `found`; `dry_run` is also set when `run` is a `--dry-run` run |
 | `approve` | `bug approve` (owner) | `priority (P1\|P2\|P3)` | `found → open` |
 | `reject` | `bug reject` (owner) | `reason` (e.g. "not a bug", "same as B-4") | any state but `done → rejected` |
 | `reopen` | `bug reopen` (owner) | — | `done \| rejected → open`; clears agent, branch, passes |
 | `claim` | `bug claim` | — | `agent = by`, and the claimer has read the card (`acked = rev`) |
 | `move` | `bug move` | `to (open\|poc\|inprogress\|testing), branch?` | see moves below |
 | `note` | `bug note` | `text` | card's last note; the agent heartbeat |
-| `edit` | `bug edit` | any of `title, do, see, want, proof, priority, flow, done_when, limit, limit_unit` | changes fields, `rev += 1`. By the card's own agent: counts as read. By anybody else: a card in `inprogress \| testing` goes back to `poc`. `priority` only by the owner |
+| `edit` | `bug edit` | any of `title, do, see, want, proof, priority, flow, done_when, limit, limit_unit`, or `team` (a routing label: alone it changes nothing else, no `rev` bump, no bounce to poc; empty clears it) | changes fields, `rev += 1`. By the card's own agent: counts as read. By anybody else: a card in `inprogress \| testing` goes back to `poc`. `priority` only by the owner |
 | `ack` | `bug ack` | `rev` | the agent has read revision `rev` |
 | `review` | `bug review` | `ok, text` | a second pair of eyes on a card in `testing` (screens light and dark, the diff); never by the card's own agent |
 | `measure` | `bug measure` | `value, unit, run?` | a lag number (typed by an agent for now; the engine reads it from the test result once speed tests exist) |
@@ -206,12 +231,16 @@ Moves (`bug move --to`), all refused on `found`, `done`, `rejected`:
 - `inprogress → testing`: needs `branch` (given here or earlier)
 - `testing → inprogress`, and `poc | inprogress | testing → open` (gives the card back; clears agent)
 
+`kind: task` is planned feature work. It never counts for `freeze`, and
+`bug verify` skips the `red` check for it. `team` is an optional short
+lowercase label (`design`, `dev`, `qa`…, up to 24 characters) on any card.
+
 ### Card (`e2e bug list <project> --json`, `e2e bug show <project> <id> --json`)
 ```json
 {"project":"camipack","freeze":true,
  "counts":{"found":2,"open":1,"poc":1,"inprogress":1,"testing":1,"done":2,"rejected":1},
  "bugs":[{"id":"B-12","state":"poc","title":"Map freezes about 1 s when a day opens",
-   "kind":"lag","priority":"P1","suggest":"P1","dry_run":false,
+   "kind":"lag","team":"dev","priority":"P1","suggest":"P1","dry_run":false,
    "do":"Open a day","see":"Map freezes about 1 s","want":"No freeze","proof":"video in run camipack-100",
    "flow":"days/07-day-map-open","run":"camipack-100",
    "done_when":"days/07 passes 3 runs in a row; open time under 300 ms","limit":300,"limit_unit":"ms",
@@ -257,7 +286,7 @@ It appends one `verify` line either way and exits 0 when Done, 1 otherwise.
 
 ### Commands
 ```
-e2e bug add <project> --title … --do … --see … --want … [--proof …] [--kind bug|lag]
+e2e bug add <project> --title … --do … --see … --want … [--proof …] [--kind bug|lag|task] [--team t]
             [--flow suite/flow] [--run run-id] [--suggest P1|P2|P3] [--dry-run] --by <who>
 e2e bug approve <project> <id> --priority P1|P2|P3 --by owner [--via chat|console|phone]
 e2e bug reject  <project> <id> --reason … --by owner [--via …]
@@ -266,12 +295,12 @@ e2e bug claim   <project> <id> --by <agent>
 e2e bug move    <project> <id> --to open|poc|inprogress|testing [--branch name] --by <agent>
 e2e bug note    <project> <id> --text … --by <who>
 e2e bug edit    <project> <id> [--title …] [--do …] [--see …] [--want …] [--proof …]
-            [--priority P1|P2|P3] [--flow …] [--done-when …] [--limit N] [--limit-unit ms] --by <who>
+            [--priority P1|P2|P3] [--flow …] [--team t] [--done-when …] [--limit N] [--limit-unit ms] --by <who>
 e2e bug ack     <project> <id> --by <agent>
 e2e bug measure <project> <id> --value N [--unit ms] [--run run-id] --by <who>
 e2e bug review  <project> <id> [--no] [--text …] --by <another agent>
 e2e bug verify  <project> <id>
-e2e bug list    <project> [--state found,open,…]
+e2e bug list    <project> [--state found,open,…] [--team t]
 e2e bug show    <project> <id>
 ```
 Text fields are capped (title 200, others 2000 characters). Each writing

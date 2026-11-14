@@ -92,8 +92,12 @@ class FakeBackend(object):
 
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
         name = flow["id"].rsplit("/", 1)[-1]
-        steps = ["launchApp %s" % app["bundle_id"], "tap id=%s.start" % flow["suite"],
-                 "assertVisible id=%s.done" % flow["suite"]]
+        if flow["engine"] == "godot":
+            steps = ["godot --headless %s" % (flow.get("script") or flow.get("scene")),
+                     "assert %s" % flow["id"]]
+        else:
+            steps = ["launchApp %s" % app["bundle_id"], "tap id=%s.start" % flow["suite"],
+                     "assertVisible id=%s.done" % flow["suite"]]
         dur = 3.0 if "slow" in name else self.step_s * len(steps)
         log = []
         t0 = time.time()
@@ -110,6 +114,8 @@ class FakeBackend(object):
         if self._stop.is_set():
             ok = False
         self._write(outdir, log, ok)
+        if not ok and flow["engine"] == "godot":
+            return {"status": "failed", "message": "dry-run: %s exited 1" % flow["id"], "crash": None}
         if not ok:
             self.screenshot(udid, os.path.join(outdir, "screenshot.png"))
             return {"status": "failed", "message": "dry-run: assertVisible id=%s.done not found" % flow["suite"],

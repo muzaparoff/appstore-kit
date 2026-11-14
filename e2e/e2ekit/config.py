@@ -20,6 +20,23 @@ QUARANTINE_AFTER = 3
 RAM_FREE_GB = 3.0
 DISK_FREE_GB = 12.0
 
+# Release block (RELEASE-PLAN.md): (default, cap) seconds. upload and processing
+# belong to later slices; they are validated now so app.yml never changes shape.
+RELEASE_LIMITS = {"build": (2400, 3600), "upload": (1200, 3600), "processing": (1800, 7200)}
+RELEASE_ENGINES = ("godot", "xcode")
+RELEASE_COMMON = ("engine", "scheme", "bundle_id", "team_id", "gate", "limits")
+RELEASE_KEYS = {
+    "godot": RELEASE_COMMON + ("preset", "export_to", "version_from"),
+    "xcode": RELEASE_COMMON + ("export_options", "build_number_offset"),
+}
+RELEASE_REQUIRED = {
+    "godot": ("preset", "export_to", "scheme", "bundle_id", "team_id", "version_from"),
+    "xcode": ("scheme", "bundle_id", "team_id"),
+}
+VERSION_FILES = ("export_presets.cfg",)
+BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$")
+TEAM_RE = re.compile(r"^[A-Z0-9]{10}$")
+SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$")
 ENGINES = ("maestro", "xcuitest", "godot")
 KINDS = ("ios", "godot")
 # simctl privacy services an app.yml may grant; anything else is a typo.
@@ -73,6 +90,78 @@ def clamp_limits(raw):
             hits.append({"limit": key, "asked": asked, "used": value, "cap": cap})
         limits[key] = value
     return limits, hits
+
+
+def _release_str(rel, key, pattern=None):
+    v = rel[key]
+    if not isinstance(v, str) or not v.strip() or len(v) > 200 or any(ord(c) < 32 for c in v):
+        raise ConfigError("release.%s: must be a non-empty string" % key)
+    if pattern is not None and not pattern.match(v):
+        raise ConfigError("release.%s: %r is not valid" % (key, v))
+    return v
+
+
+def validate_release(raw, suites, kind, hits):
+    """The optional `release:` block. Unknown keys are refused, not ignored."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("release: must be a mapping")
+    engine = raw.get("engine")
+    if engine not in RELEASE_ENGINES:
+        raise ConfigError("release.engine: must be one of %s" % ", ".join(RELEASE_ENGINES))
+    unknown = set(raw) - set(RELEASE_KEYS[engine])
+    if unknown:
+        raise ConfigError("release: unknown key(s) %s for engine %s" % (", ".join(sorted(map(str, unknown))), engine))
+    for key in RELEASE_REQUIRED[engine]:
+        if raw.get(key) in (None, ""):
+            raise ConfigError("release: missing %s" % key)
+    if engine == "godot" and kind != "godot":
+        raise ConfigError("release: engine godot needs kind godot")
+    rel = {"engine": engine}
+    rel["scheme"] = _release_str(raw, "scheme", SCHEME_RE)
+    rel["bundle_id"] = _release_str(raw, "bundle_id", BUNDLE_RE)
+    rel["team_id"] = _release_str(raw, "team_id", TEAM_RE)
+    gate = raw.get("gate", [])
+    if not isinstance(gate, list) or not all(isinstance(g, str) for g in gate):
+        raise ConfigError("release.gate: must be a list of suite names")
+    missing = [g for g in gate if g not in suites]
+    if missing:
+        raise ConfigError("release.gate: unknown suite(s) %s (have: %s)" % (", ".join(missing), ", ".join(suites)))
+    rel["gate"] = list(dict.fromkeys(gate))
+    if engine == "godot":
+        rel["preset"] = _release_str(raw, "preset")
+        export_to = _release_str(raw, "export_to")
+        parts = export_to.split("/")
+        if (export_to.startswith("/") or any(p in ("", ".", "..") for p in parts)
+                or not export_to.endswith(".xcodeproj") or "\\" in export_to):
+            raise ConfigError("release.export_to: a relative path ending in .xcodeproj, no '..' "
+                              "(it lives under the engine's build folder, never in the app repo)")
+        rel["export_to"] = export_to
+        if raw["version_from"] not in VERSION_FILES:
+            raise ConfigError("release.version_from: must be one of %s" % ", ".join(VERSION_FILES))
+        rel["version_from"] = raw["version_from"]
+    else:
+        opts = raw.get("export_options")
+        rel["export_options"] = _release_str(raw, "export_options") if opts is not None else None
+        off = raw.get("build_number_offset", 0)
+        if isinstance(off, bool) or not isinstance(off, int) or off < 0:
+            raise ConfigError("release.build_number_offset: must be a whole number, 0 or more")
+        rel["build_number_offset"] = off
+    lraw = raw.get("limits") or {}
+    if not isinstance(lraw, dict):
+        raise ConfigError("release.limits: must be a mapping")
+    bad = set(lraw) - set(RELEASE_LIMITS)
+    if bad:
+        raise ConfigError("release.limits: unknown key(s) %s" % ", ".join(sorted(map(str, bad))))
+    rel["limits"] = {}
+    for key, (default, cap) in RELEASE_LIMITS.items():
+        asked = parse_duration(lraw[key], "release.limits." + key) if key in lraw else default
+        used = max(1, min(asked, cap))
+        if used != asked:
+            hits.append({"limit": "release." + key, "asked": asked, "used": used, "cap": cap})
+        rel["limits"][key] = used
+    return rel
 
 
 def _str_list(value, what):
@@ -173,6 +262,8 @@ def validate_app(data, repo):
         suite["budget"] = max(1, budget)
         suites[name] = suite
 
+    release = validate_release(data.get("release"), suites, kind or ("ios" if needs_xcode else "godot"), hits)
+
     return {
         "project": project,
         "repo": os.path.abspath(repo),
@@ -189,6 +280,7 @@ def validate_app(data, repo):
         "suites": suites,
         "limits": limits,
         "limit_hits": hits,
+        "release": release,
     }
 
 

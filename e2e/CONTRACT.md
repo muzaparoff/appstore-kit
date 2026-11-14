@@ -27,7 +27,8 @@ uses the same venv. No other dependencies.
     sim-1.lock … sim-N.lock  fcntl locks: the simulator pool (N = machine cap 3)
     project-<name>.lock      fcntl lock: one active run per project
     golden.json              {"<device>|<runtime>": "<udid>"} golden sims
-  build/<project>/           DerivedData for that project (kept between runs)
+  build/<project>/           DerivedData for that project (kept between runs);
+                             release-export/ = Godot's Xcode project of the last build
   <project>/
     history.ndjson           append-only: one line per finished run
                              {"run","finished","status","counts","sha256"}
@@ -35,6 +36,9 @@ uses the same venv. No other dependencies.
                              mark ∈ fix | not-a-bug | flaky
     quarantine.json          {"<flow>": {"flaky_runs": n, "since": ts}}
     bugs.ndjson              append-only: one line per bug-card event ("Bug board")
+    releases.ndjson          append-only: one line per finished build (see "Builds")
+    build_number             last build number handed out (only read by `build`)
+    releases/<project>-rel-<n>/  one build; see "Builds"
     runs/<run-id>/           run-id = "<project>-<n>", n increments
       request.json           written by `e2e run` before anything else
       state.json             rewritten atomically (tmp + rename) as it goes
@@ -136,6 +140,65 @@ through the same scheduler, on a simulator worker, without video.
 Maestro flows get seams as env: `-e SEAM_RESET="-e2e.reset"` etc., and
 `APP_ID=<bundle_id>`.
 
+### Release block (optional)
+
+`release:` in app.yml enables `e2e build`. Unknown keys are refused. A project
+without it behaves exactly as before. Plan and later slices: `RELEASE-PLAN.md`.
+```yaml
+release:
+  engine: godot             # godot | xcode (xcode: shape only; a build is refused "not built yet")
+  preset: iOS               # godot: preset name in export_presets.cfg
+  export_to: Eldmark.xcodeproj  # godot: relative, ends .xcodeproj, lives under build/<project>/release-export/
+  scheme: Eldmark
+  bundle_id: com.muzaparoff.eldmark
+  team_id: 83HPSY452Y
+  version_from: export_presets.cfg   # godot: application/short_version of the preset
+  gate: [unit]              # existing suites, run on this commit first (default: none)
+  limits: {build: 40m, upload: 20m, processing: 30m}   # per phase; defaults, caps 60m/60m/2h
+```
+`engine: godot` needs `kind: godot`. xcode takes `export_options` and
+`build_number_offset` instead of the godot-only keys. `upload` and
+`processing` are read but unused until the upload slice.
+
+## Builds (`e2e build`)
+
+`e2e build <project> [--from <folder>] [--by …] [--dry-run] [--detach]` makes
+one build: **gate** (the `gate` suites as an ordinary test run on this commit,
+inside the build's project lock; it appears in `history.ndjson`; skipped when
+the list is empty), **export** (`godot --headless --path <repo> --export-release
+<preset> <export root>/<export_to>`), **archive** (`xcodebuild … -configuration
+Release -sdk iphoneos -destination generic/platform=iOS -archivePath … 
+CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive`). Export and archive
+hold `build.lock`; the whole build holds `project-<name>.lock`. Each of export
+and archive is killed (process group) at `limits.build`. No signing, no upload,
+no App Store Connect: the report says `"signed": false`. Disk free ≥ 5 GB.
+`--dry-run` uses the fake backend (`E2E_FAKE_BUILD_FAIL=<phase>` /
+`E2E_FAKE_BUILD_SLOW=<phase>` force a failure or a hang). Export goes under
+`build/<project>/release-export/`, never into the app repo.
+
+```
+<project>/releases/<project>-rel-<n>/
+  request.json   {"release","project","type":"build","version","commit","branch","dirty",
+                  "requested_by","requested_at","dry_run","from","gate","no_upload":true}
+  state.json     {"release","status","phase","steps":[…],"pid",…}   status as for runs
+  events.ndjson  queued, phase_start/phase_end{phase,status,duration_s}, gate_run, limit_hit, done
+  steps/<phase>.log   export, archive (full output)
+  artifacts/<Scheme>.xcarchive   kept only for the latest passed build (earlier ones are
+                  removed; a dry build never removes a real archive)
+  report.json    written once, then the folder is read-only (executable bits kept)
+```
+`report.json`: `release, project, type, status (passed|failed|stopped|error),
+phase, commit, branch, dirty, version, build_number (null: unsigned builds spend
+none), build_number_last, signed (false), dry_run, requested_by, started,
+finished, gate {suites,run,status}|null, steps [{phase,status,duration_s,log}],
+failures [{phase,kind: failed|timeout,message,log_tail (last 40 lines)}],
+artifacts {archive {path,size_bytes,app}}, limits`. A failing phase stops the
+build; later phases do not run. The marketing version is read from
+`application/short_version` of the preset (format `1.2.3`) before anything is
+taken; `build_number` file is created as `0` and only read.
+`releases.ndjson` line: `{"release","finished","status","version","build":null,
+"commit","sha256"}`; `e2e verify` checks it (`{"release","status","project"}`).
+
 ## Limits
 
 Defaults, and hard caps the app.yml can't exceed (engine clamps, logs
@@ -166,13 +229,15 @@ All commands accept `--json` for machine output. Exit 0 = ok.
 | `e2e plan <project> --suite a,b` | any | estimate (s), sims, needs build?; runs nothing |
 | `e2e run <project> --suite a,b [--mode scripted] [--by console\|cli\|claude] [--dry-run] [--detach]` | operator | create run, queue, build, test, report. `--detach` prints run-id and runs in background (new session, own process group) |
 | `e2e run <project> --flow <suite>/<flow>[,…] [--from <folder>] …` | operator | `--flow` runs only the named flows (ids as in state.json; `--suite` not needed). `--from` builds from another checkout of the same repository (the registered folder or a worktree of it; anything else is refused): same project, same history |
-| `e2e stop <run-id>` / `e2e stop --all` | operator | SIGTERM the run's process group; run cleans up and ends `stopped` |
-| `e2e status [<run-id>]` | any | machine gauges + active runs |
+| `e2e build <project> [--from <folder>] [--by …] [--dry-run] [--detach]` | operator | unsigned build of a project with a `release:` block ("Builds"). No upload. Agents may run it. `release` does not exist yet and will be owner-only |
+| `e2e builds <project>` / `e2e build-report <release-id>` | any | list builds (newest first) / print one report |
+| `e2e stop <run-id>` / `e2e stop --all` | operator | SIGTERM the run's process group; run cleans up and ends `stopped`. Also takes a build id (`<project>-rel-<n>`) |
+| `e2e status [<run-id>]` | any | machine gauges + active runs; unfinished builds in a `builds` key (only when there are some) |
 | `e2e report <run-id>` | any | print report summary |
 | `e2e verify [<project>]` | any | recheck report hashes |
 | `e2e triage <run-id> <flow> --mark fix\|not-a-bug\|flaky --by <who> [--note …]` | operator | append one line to `triage.ndjson` |
 | `e2e watch <run-id> [--quiet]` | any | follow a run: prints its events as they are written and ends when the run ends. With `--json` each line is the raw event, then one last line `{"type":"report","run","status","counts","failures":[{"flow","kind","message"}]}`. `--quiet` prints only `flow_end` that did not pass, `limit_hit`, and the last line |
-| `e2e brief [<project>] [--line]` | any | one screen: active runs, last result per suite, bug cards that need the owner, design freeze. `--line` = one line for a status line |
+| `e2e brief [<project>] [--line]` | any | one screen: active runs, last result per suite, last real build (one line; `last_build` in JSON, only when one exists), bug cards that need the owner, design freeze. `--line` = one line for a status line |
 | `e2e bug …` | see "Bug board" | the only writer of `bugs.ndjson` |
 | `e2e clean` | admin | delete orphan `e2e-*` sims, stale live/ dirs, stale locks |
 | `e2e prune <project> --keep N` | admin | the only command that deletes history |
@@ -333,6 +398,9 @@ commits, pushes, uploads or signs.
 
 ## Console roles
 
+- A project with a `release:` block gets a read-only Builds page
+  (`/projects/<name>/builds`, step logs at `/builds/<id>/steps/<phase>.log`).
+  No button starts or stops a build in this slice.
 - **viewer**: every GET. Mobile user agents are always viewer.
 - **operator**: POST `/api/runs` (start), POST `/api/runs/<id>/stop`
   (only runs with `requested_by == console`), POST `/api/triage`

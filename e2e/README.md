@@ -24,6 +24,8 @@ bin/e2e plan camipack --suite smoke,trips     # estimate; runs nothing
 bin/e2e run camipack --suite smoke --dry-run  # fake backend, no Xcode/sims
 bin/e2e run camipack --suite smoke --detach   # real run in background, prints run id
 bin/e2e status [camipack-14]                  # machine gauges + active runs
+bin/e2e build eldmark [--dry-run]            # gate + godot export + unsigned archive (needs release: in app.yml)
+bin/e2e builds eldmark ; bin/e2e build-report eldmark-rel-1
 bin/e2e stop camipack-14 [--wait 30]          # or: stop --all
 bin/e2e report camipack-14
 bin/e2e triage camipack-14 trips/02-edit --mark fix --by owner [--note "…"]
@@ -60,6 +62,11 @@ Each `*.yaml` in a Maestro suite's folder is one flow (`config.yaml` is
 skipped). A project with only `engine: godot` suites (`script:` or `flows:`, see CONTRACT.md) needs no Xcode, build or simulator. Each `tests:` entry is one XCUITest flow (`-only-testing`). Maestro
 flows also get `APP_ID` and `E2E_WAIT_MS`.
 
+`build` is the first slice of a release pipeline (`e2e/RELEASE-PLAN.md`):
+unsigned, nothing uploaded. Its optional `release:` block in app.yml is
+described in CONTRACT.md; projects without it are unaffected. `release` does
+not exist yet and will be owner-only.
+
 ## Where data lives
 
 `$E2E_HOME`, default `~/e2e-runs`:
@@ -71,6 +78,8 @@ flows also get `APP_ID` and `E2E_WAIT_MS`.
   `events.ndjson`, `flows/<suite>/<flow>/…`, `report.json`, `engine.log`
   (detached runs). Read-only once finished.
 - `<project>/history.ndjson`, `quarantine.json`, `triage.ndjson`
+- `<project>/releases/<project>-rel-<n>/`, `releases.ndjson`, `build_number` —
+  builds; the `.xcarchive` is kept for the latest passed build only
 
 Each new run trims earlier runs of the same project: videos (except failed
 flows of the latest one), raw logs, Maestro output, xcresult bundles and

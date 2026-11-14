@@ -16,6 +16,12 @@ Add `--json` to any command for data instead of text. The full contract is
   `e2e run <project> --flow <suite>/<flow> --by claude --detach`
 - **A whole suite: ask the owner first** with project, suites, time estimate
   (`e2e plan <project> --suite a,b`) and simulators. Run only after a yes.
+- **`e2e build <project> --by claude [--detach]`** (unsigned: gate suites, Godot
+  export, archive; nothing is signed or uploaded) is allowed for a project with
+  a `release:` block. It takes the project and build locks, so ask first if
+  others are running. Read it with `e2e builds <project>` and
+  `e2e build-report <id>`. `e2e release` does not exist yet and will be
+  owner-only: never upload, sign or touch App Store Connect.
 - **Owner decisions** (`bug approve | reject | reopen`, and `--priority` in
   `bug edit`) take `--by owner`. Pass it only when the owner said so in this
   chat, in their own words, and add `--via chat`. A subagent never passes it.

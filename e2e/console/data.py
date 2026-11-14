@@ -73,7 +73,7 @@ def run_dir(run_id):
 
 
 REL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})-rel-(\d{1,9})$")
-BUILD_LOGS = ("export", "archive")
+BUILD_LOGS = ("export", "archive", "sign", "validate", "upload", "processing", "compliance", "attach")
 LOG_MAX = 1024 * 1024
 
 
@@ -108,7 +108,12 @@ def list_builds(project, limit=100):
         src = rep or read_json(d / "state.json", {}) or {}
         pid = src.get("pid")
         logs = [ph for ph in BUILD_LOGS if (d / "steps" / (ph + ".log")).is_file()]
+        asc_info = (rep or {}).get("asc") or {}
         out.append({
+            "type": src.get("type") or req.get("type") or "build",
+            "build_number": src.get("build_number"), "asc_state": asc_info.get("processing_state"),
+            "groups": asc_info.get("groups") or None, "uploaded": bool((rep or {}).get("uploaded")),
+            "no_upload": bool(req.get("no_upload")) and req.get("type") == "release",
             "release": rid, "status": src.get("status", "queued"), "phase": src.get("phase"),
             "commit": src.get("commit") or req.get("commit"), "version": src.get("version") or req.get("version"),
             "signed": bool(src.get("signed", False)), "dry_run": bool(req.get("dry_run")),

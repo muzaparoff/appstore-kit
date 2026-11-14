@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 
-from . import build, machine, proc, sims
+from . import asc, build, machine, proc, sims
 
 MAESTRO_HOME = os.path.expanduser("~/.maestro/bin")
 CRASH_RE = re.compile(r"crash", re.I)
@@ -76,6 +76,36 @@ class RealBackend(object):
         """One external step of a build (godot export, xcodebuild archive).
         `outputs` is for the dry-run twin only."""
         return proc.run(cmd, timeout=timeout, log_path=log_path, cwd=cwd, keep_out=False)
+
+    # --- Apple side ---------------------------------------------------------
+
+    def asc(self):
+        return asc.Client(asc.load_settings())
+
+    def altool(self, kind, ipa, log_path, timeout):
+        """`xcrun altool --validate-app|--upload-app`. Output goes to the log
+        (scrubbed later by the caller); altool finds the key by its id."""
+        s = asc.load_settings()
+        flag = "--upload-app" if kind == "upload" else "--validate-app"
+        cmd = ["xcrun", "altool", flag, "-f", ipa, "-t", "ios", "--apiKey", s.key_id, "--apiIssuer", s.issuer_id]
+        env = dict(os.environ)
+        key_dir = asc.altool_key_dir(s)
+        if key_dir:
+            env["API_PRIVATE_KEYS_DIR"] = key_dir
+        return proc.run(cmd, timeout=timeout, log_path=log_path, env=env, keep_out=False)
+
+    def identities(self, team):
+        """[(sha1, name)] of valid code-signing identities, one row per hash."""
+        out = proc.run(["security", "find-identity", "-v", "-p", "codesigning"], timeout=60).out
+        seen, rows = set(), []
+        for m in re.finditer(r'^\s*\d+\) ([0-9A-F]{40}) "(.*)"', out, re.M):
+            if m.group(1) not in seen:
+                seen.add(m.group(1))
+                rows.append((m.group(1), m.group(2)))
+        return rows
+
+    def codesign(self, app_path, bundle_id, team):
+        return proc.run(["codesign", "-dv", "--verbose=2", app_path], timeout=120).out
 
     def prepare_golden(self, app):
         return sims.ensure_golden(app["device"], app["runtime"])

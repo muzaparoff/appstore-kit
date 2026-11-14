@@ -12,7 +12,7 @@ import threading
 import time
 import zlib
 
-from . import proc
+from . import apple_fake, asc, proc
 
 COLORS = [(52, 168, 83), (66, 133, 244), (251, 188, 5)]
 
@@ -92,6 +92,27 @@ class FakeBackend(object):
             with open(path, "wb") as f:
                 f.write(data)
         return proc.Result(0, "", False, False)
+
+    # --- Apple side (apple_fake.py): nothing leaves this machine ----------------
+
+    def asc(self):
+        asc.load_settings()  # the same refusals as the real thing, fake values
+        return apple_fake.FakeApple()
+
+    def altool(self, kind, ipa, log_path, timeout):
+        settings = asc.load_settings()
+        text, code = apple_fake.altool_text("ios", ipa, kind)
+        if apple_fake.load().get("echo_secrets"):
+            text = "apiKey %s apiIssuer %s\n" % (settings.key_id, settings.issuer_id) + text
+        with open(log_path, "a") as f:
+            f.write(text)
+        return proc.Result(code, text, False, False)
+
+    def identities(self, team):
+        return apple_fake.identities(team)
+
+    def codesign(self, app_path, bundle_id, team):
+        return apple_fake.codesign_text(app_path, bundle_id, team)
 
     def prepare_golden(self, app):
         return "FAKE-GOLDEN"

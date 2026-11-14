@@ -24,7 +24,9 @@ bin/e2e plan camipack --suite smoke,trips     # estimate; runs nothing
 bin/e2e run camipack --suite smoke --dry-run  # fake backend, no Xcode/sims
 bin/e2e run camipack --suite smoke --detach   # real run in background, prints run id
 bin/e2e status [camipack-14]                  # machine gauges + active runs
-bin/e2e build eldmark [--dry-run]            # gate + godot export + unsigned archive (needs release: in app.yml)
+bin/e2e build eldmark [--signed] [--dry-run]  # gate + godot export + archive; --signed: signed archive + .ipa, no upload
+bin/e2e release eldmark --by owner [--no-upload] [--resume REL]   # OWNER ONLY: validate, upload, wait, compliance, attach
+bin/e2e attach eldmark --build N --by owner  # OWNER ONLY: repair path
 bin/e2e builds eldmark ; bin/e2e build-report eldmark-rel-1
 bin/e2e stop camipack-14 [--wait 30]          # or: stop --all
 bin/e2e report camipack-14
@@ -62,10 +64,13 @@ Each `*.yaml` in a Maestro suite's folder is one flow (`config.yaml` is
 skipped). A project with only `engine: godot` suites (`script:` or `flows:`, see CONTRACT.md) needs no Xcode, build or simulator. Each `tests:` entry is one XCUITest flow (`-only-testing`). Maestro
 flows also get `APP_ID` and `E2E_WAIT_MS`.
 
-`build` is the first slice of a release pipeline (`e2e/RELEASE-PLAN.md`):
-unsigned, nothing uploaded. Its optional `release:` block in app.yml is
-described in CONTRACT.md; projects without it are unaffected. `release` does
-not exist yet and will be owner-only.
+`build`, `release` and `attach` are a release pipeline (`e2e/RELEASE-PLAN.md`).
+`build` is unsigned, `build --signed` signs and makes an .ipa; neither uploads.
+`release` and `attach` write to App Store Connect and are owner only
+(`--by owner`). Settings (`ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_KEY_PATH`) live
+in `~/.config/e2e/release.env`, mode 600; never in a repo or a run folder.
+The optional `release:` block in app.yml is described in CONTRACT.md; projects
+without it are unaffected.
 
 ## Where data lives
 

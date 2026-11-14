@@ -24,6 +24,8 @@ uses the same venv. No other dependencies.
   projects.json              registry: [{"name","path","added"}]   (admin: e2e add)
   engine/
     build.lock               fcntl lock: the one build slot
+    signing.lock             fcntl lock: one signing/upload at a time, all projects
+    fake-apple.json          dry runs only: the fake Apple's state and call log
     sim-1.lock … sim-N.lock  fcntl locks: the simulator pool (N = machine cap 3)
     project-<name>.lock      fcntl lock: one active run per project
     golden.json              {"<device>|<runtime>": "<udid>"} golden sims
@@ -37,7 +39,7 @@ uses the same venv. No other dependencies.
     quarantine.json          {"<flow>": {"flaky_runs": n, "since": ts}}
     bugs.ndjson              append-only: one line per bug-card event ("Bug board")
     releases.ndjson          append-only: one line per finished build (see "Builds")
-    build_number             last build number handed out (only read by `build`)
+    build_number             last build number handed out (`release` writes it when it uploads)
     releases/<project>-rel-<n>/  one build; see "Builds"
     runs/<run-id>/           run-id = "<project>-<n>", n increments
       request.json           written by `e2e run` before anything else
@@ -155,10 +157,21 @@ release:
   version_from: export_presets.cfg   # godot: application/short_version of the preset
   gate: [unit]              # existing suites, run on this commit first (default: none)
   limits: {build: 40m, upload: 20m, processing: 30m}   # per phase; defaults, caps 60m/60m/2h
+  # needed by `build --signed` and `release` (checked when they start, not at `build`):
+  signing: {identity: pin, profile: "Eldmark App Store"}   # pin | "<40-char SHA-1>"; profile name
+  asc_app_id: "6834724255"            # App Store Connect app id (digits)
+  testflight: {groups: all, uses_encryption: false}   # all | [group names]; compliance answer
 ```
 `engine: godot` needs `kind: godot`. xcode takes `export_options` and
-`build_number_offset` instead of the godot-only keys. `upload` and
-`processing` are read but unused until the upload slice.
+`build_number_offset` instead of the godot-only keys. `limits.build` bounds
+export, archive and sign; `upload` bounds each altool run; `processing` bounds
+the wait for Apple. `signing.identity: pin` takes the one valid "Apple
+Distribution … (<team_id>)" identity in the keychain and refuses when there
+are several (pin one by hash instead); the hash is passed to both xcodebuild
+calls and is never written anywhere (reports show its last 6 characters).
+`build --signed` needs `signing`; `release` needs `signing`, `asc_app_id` and
+`testflight`; `attach` needs the last two. A missing key is named and nothing
+starts.
 
 ## Builds (`e2e build`)
 
@@ -172,6 +185,8 @@ CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive`). Export and archive
 hold `build.lock`; the whole build holds `project-<name>.lock`. Each of export
 and archive is killed (process group) at `limits.build`. No signing, no upload,
 no App Store Connect: the report says `"signed": false`. Disk free ≥ 5 GB.
+`--signed` goes on to a signed archive, an .ipa and a local signature check
+(next section); it never uploads.
 `--dry-run` uses the fake backend (`E2E_FAKE_BUILD_FAIL=<phase>` /
 `E2E_FAKE_BUILD_SLOW=<phase>` force a failure or a hang). Export goes under
 `build/<project>/release-export/`, never into the app repo.
@@ -198,6 +213,91 @@ build; later phases do not run. The marketing version is read from
 taken; `build_number` file is created as `0` and only read.
 `releases.ndjson` line: `{"release","finished","status","version","build":null,
 "commit","sha256"}`; `e2e verify` checks it (`{"release","status","project"}`).
+For `release` and signed builds `build` carries the build number.
+
+## Signed builds, releases, attach
+
+Secrets: `~/.config/e2e/release.env` (mode 600; `$E2E_RELEASE_ENV` overrides
+the path) holds `ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_KEY_PATH` (a .p8, mode
+600 too). `e2ekit/asc.py` refuses to run when either file is looser than
+600, a value is missing or the key file is absent; errors name files and keys,
+never values. Key id and issuer id go through a scrubber before anything is
+written to a step log, event, state, report or `engine.log`. The .p8 is read
+by `openssl` only and never copied; altool is pointed at the key's own folder
+through `API_PRIVATE_KEYS_DIR` (the key file must be named `AuthKey_<id>.p8`
+for that, else altool's usual folders apply).
+
+`e2e build <project> --signed`: phases gate, export, **archive** (signed:
+`CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=… CODE_SIGN_IDENTITY=<sha1>
+PROVISIONING_PROFILE_SPECIFIER=<profile> MARKETING_VERSION=<v>
+CURRENT_PROJECT_VERSION=<n>`), **sign** (`-exportArchive`, method
+app-store-connect, hash pinned in the export options; then `codesign -dv
+--verbose=2` must show the bundle id, `Authority=Apple Distribution` and the
+team). The exported project is patched in its Info.plist files (only where
+the version is a literal, under the engine's build folder, never the app
+repo) and the archive's own Info.plist must then carry the chosen version and
+number, else the archive phase fails. Agents may run it. Apple contact:
+read-only GET of the app's builds for the number (a `ReadOnly` client refuses
+any other method); with no settings file the counter alone decides. No upload,
+no counter spent.
+
+**Build number** = max(App Store Connect's highest `version` for the app, the
+`build_number` file) + 1.
+
+`e2e release <project> [--version X.Y.Z] [--no-upload] [--via chat|console]
+[--from …] [--dry-run] [--detach] --by owner` (**owner only**; any other `--by`
+is refused before anything happens; the library refuses too). Phases: gate,
+export, archive, sign, **validate** (`xcrun altool --validate-app`), **upload**
+(`--upload-app`), **processing** (poll until the build leaves PROCESSING; it
+is absent from the list for the first minutes), **compliance** (PATCH
+`usesNonExemptEncryption` from `testflight.uses_encryption` when it is null),
+**attach** (GET the app's beta groups; those named in `testflight.groups`, or
+all: an internal group with `hasAccessToAllBuilds` is counted attached with no
+call; others get POST `/v1/betaGroups/<id>/relationships/builds`; 409, or 422
+on an internal group, counts as already attached; any other status fails).
+`passed` only when the build is VALID, compliance is answered, internal
+testers' `internalBuildState` is READY_FOR_BETA_TESTING (when an internal group
+is targeted) and every group that needed a call lists the build. `--no-upload`
+stops after validate and ends `passed` with `"uploaded": false`; it spends no
+number. Each finished phase is in `state.json` (`done`, `progress`) before the
+next starts.
+
+altool verdict rule: the closing line decides. "UPLOAD|VERIFY SUCCEEDED with
+no errors" is success even with ERROR lines before it (kept in the log, noted
+in the step); "… FAILED" is failure even at exit 0; a verdict with a nonzero
+exit fails; no verdict: for upload, ask App Store Connect whether the build
+number exists (then pass, noted), else fail with the ERROR lines. A transient
+sign (timeout, 5xx, connection lost) retries the phase twice (backoff 10 s,
+30 s); network errors and Apple 5xx on API calls likewise. Signing and export
+errors never retry. Before every upload attempt the engine asks Apple whether
+that build number exists and skips the upload when it does.
+
+`e2e release <project> --resume <release-id> --by owner`: opens a **new**
+record (`resumed_from`) that carries the old one's version, build number,
+archive and .ipa paths and its `done` list, and runs the phases after it.
+Only the latest release of a project, not `passed`, resumes; `--version` and
+`--no-upload` are refused (the old ones stay). The old record and the append-only history are untouched.
+
+`e2e attach <project> --build N --by owner [--via …]`: repair path: processing
+(wait VALID), compliance, attach for that build number.
+
+Locks: `signing.lock` (all projects) is taken before `build.lock` and held
+through upload (released after sign for `build --signed`, after validate for
+`--no-upload`); `project-<name>.lock` throughout. `attach` takes the project
+lock only. Stop ends altool or the polling and removes the temp export options.
+
+Release extra files and keys: `request.json` adds `signed`, `via`,
+`version_override`, `resumed_from`; `state.json`/`report.json` add `done`,
+`progress`, `signing {identity_tail, profile}`, `codesign` lines, `uploaded`,
+`asc {app_id, build_id, processing_state, compliance, internal_state,
+groups}`, `artifacts.ipa {path,size_bytes,sha256}`; `type` is `build`
+(also for `--signed`), `release` or `attach`; failure `kind` adds `signing`,
+`rejected`, `network`, `apple`, `config`. Steps: `steps/<phase>.log` for each,
+`artifacts/ipa/<Scheme>.ipa`. Retention as for archives.
+
+Dry runs use `e2ekit/apple_fake.py`: state and a call log in
+`$E2E_FAKE_APPLE` (default `<home>/engine/fake-apple.json`); it never leaves
+the machine. `E2E_ASC_POLL_S`, `E2E_RETRY_BACKOFF_S` shorten the waits.
 
 ## Limits
 
@@ -229,7 +329,9 @@ All commands accept `--json` for machine output. Exit 0 = ok.
 | `e2e plan <project> --suite a,b` | any | estimate (s), sims, needs build?; runs nothing |
 | `e2e run <project> --suite a,b [--mode scripted] [--by console\|cli\|claude] [--dry-run] [--detach]` | operator | create run, queue, build, test, report. `--detach` prints run-id and runs in background (new session, own process group) |
 | `e2e run <project> --flow <suite>/<flow>[,…] [--from <folder>] …` | operator | `--flow` runs only the named flows (ids as in state.json; `--suite` not needed). `--from` builds from another checkout of the same repository (the registered folder or a worktree of it; anything else is refused): same project, same history |
-| `e2e build <project> [--from <folder>] [--by …] [--dry-run] [--detach]` | operator | unsigned build of a project with a `release:` block ("Builds"). No upload. Agents may run it. `release` does not exist yet and will be owner-only |
+| `e2e build <project> [--signed] [--from <folder>] [--by …] [--dry-run] [--detach]` | operator | build of a project with a `release:` block ("Builds"); `--signed` adds signed archive + .ipa + signature check. Never uploads. Agents may run both |
+| `e2e release <project> [--version X.Y.Z] [--no-upload] [--resume <id>] --by owner [--via chat\|console]` | **owner only** | gate, build, sign, validate, upload, wait, compliance, attach ("Signed builds, releases, attach"). Writes to Apple |
+| `e2e attach <project> --build N --by owner [--via …]` | **owner only** | repair: wait VALID, compliance, attach |
 | `e2e builds <project>` / `e2e build-report <release-id>` | any | list builds (newest first) / print one report |
 | `e2e stop <run-id>` / `e2e stop --all` | operator | SIGTERM the run's process group; run cleans up and ends `stopped`. Also takes a build id (`<project>-rel-<n>`) |
 | `e2e status [<run-id>]` | any | machine gauges + active runs; unfinished builds in a `builds` key (only when there are some) |
@@ -394,13 +496,17 @@ command prints the card after the change (`--json`: the card object).
    chmod read-only.
 
 Engine never touches simulators whose name doesn't start with `e2e-`, never
-commits, pushes, uploads or signs.
+commits or pushes. It signs only for `build --signed` and `release`, and
+uploads or changes anything at Apple only for `release` and `attach`, which
+take `--by owner`.
 
 ## Console roles
 
 - A project with a `release:` block gets a read-only Builds page
   (`/projects/<name>/builds`, step logs at `/builds/<id>/steps/<phase>.log`).
-  No button starts or stops a build in this slice.
+  It shows, for releases, type, build number, signed yes/no, phase, App Store
+  Connect state and groups. No button starts or stops a build or release: that
+  waits for access control on the public site.
 - **viewer**: every GET. Mobile user agents are always viewer.
 - **operator**: POST `/api/runs` (start), POST `/api/runs/<id>/stop`
   (only runs with `requested_by == console`), POST `/api/triage`

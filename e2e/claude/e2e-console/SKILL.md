@@ -16,12 +16,17 @@ Add `--json` to any command for data instead of text. The full contract is
   `e2e run <project> --flow <suite>/<flow> --by claude --detach`
 - **A whole suite: ask the owner first** with project, suites, time estimate
   (`e2e plan <project> --suite a,b`) and simulators. Run only after a yes.
-- **`e2e build <project> --by claude [--detach]`** (unsigned: gate suites, Godot
-  export, archive; nothing is signed or uploaded) is allowed for a project with
-  a `release:` block. It takes the project and build locks, so ask first if
-  others are running. Read it with `e2e builds <project>` and
-  `e2e build-report <id>`. `e2e release` does not exist yet and will be
-  owner-only: never upload, sign or touch App Store Connect.
+- **`e2e build <project> --by claude [--detach]`** (gate suites, Godot export,
+  unsigned archive) and **`e2e build <project> --signed --by claude`** (also a
+  signed archive, an .ipa and a signature check; no upload, no write to Apple)
+  are allowed for a project with a `release:` block. They take the project
+  and build locks (and `--signed` the signing lock), so ask first if others
+  are running. Read with `e2e builds <project>` and `e2e build-report <id>`.
+- **`e2e release` and `e2e attach` are owner only.** They upload to App Store
+  Connect, which cannot be undone. Run them with `--by owner --via chat` only
+  when the owner told you to in this chat, in their own words; `--resume`
+  and `--no-upload` follow the same rule. A subagent never passes `--by
+  owner`. Never read, print or copy `~/.config/e2e/release.env` or the .p8 key.
 - **Owner decisions** (`bug approve | reject | reopen`, and `--priority` in
   `bug edit`) take `--by owner`. Pass it only when the owner said so in this
   chat, in their own words, and add `--via chat`. A subagent never passes it.

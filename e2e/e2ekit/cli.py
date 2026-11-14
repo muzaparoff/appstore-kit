@@ -249,21 +249,64 @@ def cmd_run(args):
 def cmd_build(args):
     app = load_from(args.project, args.source) if args.source else load_registered(args.project)
     backend = make_backend(args.dry_run)
-    rel = release.create(app, backend, args.by, source=app["repo"] if args.source else None)
+    rel = release.create(app, backend, args.by, source=app["repo"] if args.source else None,
+                         signed=args.signed)
+    return _run_release(rel, args)
+
+
+def _run_release(rel, args):
     if args.detach:
         return _detach(rel, args, key="release")
     if not args.json:
         print(rel.id, file=sys.stderr)
     status = rel.execute()
-    emit(args, {"release": rel.id, "status": status, "version": rel.version, "signed": False},
-         "%s %s %s unsigned" % (rel.id, status, rel.version))
+    signed = "sign" in rel.done
+    num = rel.progress.get("build_number")
+    emit(args, {"release": rel.id, "status": status, "version": rel.version, "signed": signed,
+                "build_number": num, "type": release.TYPE_OF[rel.mode]},
+         "%s %s %s%s %s" % (rel.id, status, rel.version or "", " (%s)" % num if num else "",
+                            "signed" if signed else "unsigned"))
     return 0 if status == "passed" else 1
 
 
+OWNER = "owner"
+
+
+def need_owner(args, what):
+    # Same rule style as the owner-only bug commands: the word of the owner,
+    # said in chat or at the console, never an agent's own decision.
+    if args.by != OWNER:
+        raise CliError("only the owner can %s (--by owner, only when the owner said so)" % what)
+
+
+def cmd_release(args):
+    need_owner(args, "release")
+    app = load_from(args.project, args.source) if args.source else load_registered(args.project)
+    backend = make_backend(args.dry_run)
+    rel = release.create_release(app, backend, args.by, via=args.via, version=args.version,
+                                 no_upload=args.no_upload, resume=args.resume)
+    return _run_release(rel, args)
+
+
+def cmd_attach(args):
+    need_owner(args, "attach")
+    app = load_registered(args.project)
+    backend = make_backend(args.dry_run)
+    rel = release.create_attach(app, backend, args.by, args.build, via=args.via)
+    return _run_release(rel, args)
+
+
 def _build_line(b):
-    return "%-18s %-8s %-9s %-8s %-9s %s%s" % (
+    extra = ""
+    if b.get("build_number"):
+        extra += "  build %s" % b["build_number"]
+    if b.get("asc_state"):
+        extra += "  %s" % b["asc_state"]
+    if b.get("type") == "attach":
+        extra = "  attach" + extra
+    return "%-18s %-8s %-9s %-8s %-9s %s%s%s" % (
         b["release"], b["status"], b["phase"] or "-", b["commit"] or "-", b["version"] or "-",
-        "signed" if b["signed"] else "unsigned", "  (dry run)" if b["dry_run"] else "")
+        "signed" if b["signed"] else "unsigned", extra, "  (dry run)" if b["dry_run"] else "")
 
 
 def cmd_builds(args):
@@ -293,6 +336,18 @@ def cmd_build_report(args):
     arch = (rep.get("artifacts") or {}).get("archive")
     if arch:
         lines.append("  archive %s (%.1f MB)" % (arch["path"], arch["size_bytes"] / 1e6))
+    ipa = (rep.get("artifacts") or {}).get("ipa")
+    if ipa and ipa.get("size_bytes"):
+        lines.append("  ipa %s (%.1f MB)" % (ipa["path"], ipa["size_bytes"] / 1e6))
+    if rep.get("build_number") is not None:
+        lines.append("  build number %s (%s)" % (rep["build_number"], rep.get("build_number_source")))
+    sg = rep.get("signing")
+    if sg and sg.get("identity_tail"):
+        lines.append("  identity ...%s, profile %s" % (sg["identity_tail"], sg.get("profile")))
+    a = rep.get("asc") or {}
+    if a.get("processing_state"):
+        lines.append("  App Store Connect: %s, compliance %s, groups %s" % (
+            a["processing_state"], a.get("compliance"), a.get("groups")))
     emit(args, dict(rep, final=final), "\n".join(lines))
     return 0
 
@@ -539,6 +594,10 @@ def cmd_brief(args):
         last = next((b for b in release.list_builds(n) if not b["dry_run"] and b["final"]), None)
         if last:
             item["last_build"] = last
+        last_rel = next((b for b in release.list_builds(n) if b["type"] == "release" and not b["dry_run"]
+                         and b["final"]), None)
+        if last_rel:
+            item["last_release"] = last_rel
         if not args.line:
             item["suites"] = _last_per_suite(n)
         projects.append(item)
@@ -567,6 +626,13 @@ def cmd_brief(args):
         if b:
             lines.append("  last build: %s %s %s %s %s" % (
                 b["release"], b["status"], b["version"], "signed" if b["signed"] else "unsigned", b["commit"] or "-"))
+        r = p.get("last_release")
+        if r:
+            lines.append("  last release: %s %s %s build %s, %s%s" % (
+                r["release"], r["status"], r["version"], r["build_number"] or "-",
+                "validated only, not uploaded" if r["no_upload"] else
+                ("uploaded, App Store Connect %s" % (r["asc_state"] or "?") if r["uploaded"] else "not uploaded"),
+                ", groups: " + ", ".join(sorted(r["groups"])) if r["groups"] else ""))
         for s, r in p["suites"].items():
             lines.append("  %-12s %-7s %s%s" % (s, r["status"], r["run"],
                                                "  " + ", ".join(r["failed"][:3]) if r["failed"] else ""))
@@ -812,14 +878,37 @@ def parser():
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--detach", action="store_true")
     s.set_defaults(fn=cmd_run)
-    s = sub.add_parser("build", help="gate, export and archive a project's release (unsigned, no upload)")
+    s = sub.add_parser("build", help="gate, export and archive a project's release (unsigned, or --signed: "
+                                     "signed archive and .ipa; never uploads)")
     s.add_argument("project")
+    s.add_argument("--signed", action="store_true", help="also sign: archive, .ipa, local signature check")
     s.add_argument("--from", dest="source", metavar="FOLDER",
                    help="build from another checkout (worktree) of the project's repository")
     s.add_argument("--by", default="cli", choices=["console", "cli", "claude"])
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--detach", action="store_true")
     s.set_defaults(fn=cmd_build)
+    s = sub.add_parser("release", help="OWNER ONLY: gate, build, sign, validate, upload, wait, answer "
+                                       "compliance, attach to TestFlight groups")
+    s.add_argument("project")
+    s.add_argument("--version", help="marketing version X.Y.Z (default: the preset's short_version)")
+    s.add_argument("--no-upload", action="store_true", help="stop after altool validate; nothing is uploaded")
+    s.add_argument("--resume", metavar="REL", help="continue this failed release from its failed phase")
+    s.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="build from another checkout (worktree) of the project's repository")
+    s.add_argument("--by", required=True, help="owner (the only value accepted)")
+    s.add_argument("--via", choices=bugs.VIAS, help="how the owner's word arrived")
+    s.add_argument("--dry-run", action="store_true", help="fake backend and fake Apple")
+    s.add_argument("--detach", action="store_true")
+    s.set_defaults(fn=cmd_release)
+    s = sub.add_parser("attach", help="OWNER ONLY, repair: wait for VALID, answer compliance, attach groups")
+    s.add_argument("project")
+    s.add_argument("--build", type=int, required=True, help="build number at App Store Connect")
+    s.add_argument("--by", required=True, help="owner (the only value accepted)")
+    s.add_argument("--via", choices=bugs.VIAS, help="how the owner's word arrived")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--detach", action="store_true")
+    s.set_defaults(fn=cmd_attach)
     s = sub.add_parser("builds")
     s.add_argument("project")
     s.set_defaults(fn=cmd_builds)

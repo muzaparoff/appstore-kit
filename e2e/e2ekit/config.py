@@ -21,10 +21,11 @@ RAM_FREE_GB = 3.0
 DISK_FREE_GB = 12.0
 
 # Release block (RELEASE-PLAN.md): (default, cap) seconds. upload and processing
-# belong to later slices; they are validated now so app.yml never changes shape.
+# are used by `release` (upload and processing waits).
 RELEASE_LIMITS = {"build": (2400, 3600), "upload": (1200, 3600), "processing": (1800, 7200)}
 RELEASE_ENGINES = ("godot", "xcode")
-RELEASE_COMMON = ("engine", "scheme", "bundle_id", "team_id", "gate", "limits")
+RELEASE_COMMON = ("engine", "scheme", "bundle_id", "team_id", "gate", "limits",
+                  "signing", "asc_app_id", "testflight")
 RELEASE_KEYS = {
     "godot": RELEASE_COMMON + ("preset", "export_to", "version_from"),
     "xcode": RELEASE_COMMON + ("export_options", "build_number_offset"),
@@ -35,6 +36,8 @@ RELEASE_REQUIRED = {
 }
 VERSION_FILES = ("export_presets.cfg",)
 BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$")
+SHA1_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+ASC_APP_RE = re.compile(r"^\d{5,15}$")
 TEAM_RE = re.compile(r"^[A-Z0-9]{10}$")
 SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$")
 ENGINES = ("maestro", "xcuitest", "godot")
@@ -101,6 +104,57 @@ def _release_str(rel, key, pattern=None):
     return v
 
 
+def _release_signing(raw):
+    """signing: {identity: pin | <sha1>, profile: <name>}. None when absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("release.signing: must be a mapping")
+    unknown = set(raw) - {"identity", "profile"}
+    if unknown:
+        raise ConfigError("release.signing: unknown key(s) %s" % ", ".join(sorted(map(str, unknown))))
+    for key in ("identity", "profile"):
+        if raw.get(key) in (None, ""):
+            raise ConfigError("release.signing: missing %s" % key)
+    ident = _release_str(raw, "identity")
+    if ident != "pin" and not SHA1_RE.match(ident):
+        raise ConfigError("release.signing.identity: 'pin' or a 40-character SHA-1 hash "
+                          "(security find-identity -v -p codesigning)")
+    return {"identity": ident if ident == "pin" else ident.upper(),
+            "profile": _release_str(raw, "profile")}
+
+
+def _release_asc_app(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)) or not ASC_APP_RE.match(str(raw)):
+        raise ConfigError("release.asc_app_id: the App Store Connect app id, digits only")
+    return str(raw)
+
+
+def _release_testflight(raw):
+    """testflight: {groups: all | [names], uses_encryption: false}. None when absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("release.testflight: must be a mapping")
+    unknown = set(raw) - {"groups", "uses_encryption"}
+    if unknown:
+        raise ConfigError("release.testflight: unknown key(s) %s" % ", ".join(sorted(map(str, unknown))))
+    for key in ("groups", "uses_encryption"):
+        if raw.get(key) is None:
+            raise ConfigError("release.testflight: missing %s" % key)
+    groups = raw["groups"]
+    if groups != "all":
+        if (not isinstance(groups, list) or not groups
+                or not all(isinstance(g, str) and g.strip() and len(g) <= 100 for g in groups)):
+            raise ConfigError("release.testflight.groups: 'all' or a list of group names")
+        groups = list(dict.fromkeys(groups))
+    if not isinstance(raw["uses_encryption"], bool):
+        raise ConfigError("release.testflight.uses_encryption: true or false")
+    return {"groups": groups, "uses_encryption": raw["uses_encryption"]}
+
+
 def validate_release(raw, suites, kind, hits):
     """The optional `release:` block. Unknown keys are refused, not ignored."""
     if raw is None:
@@ -148,6 +202,9 @@ def validate_release(raw, suites, kind, hits):
         if isinstance(off, bool) or not isinstance(off, int) or off < 0:
             raise ConfigError("release.build_number_offset: must be a whole number, 0 or more")
         rel["build_number_offset"] = off
+    rel["signing"] = _release_signing(raw.get("signing"))
+    rel["asc_app_id"] = _release_asc_app(raw.get("asc_app_id"))
+    rel["testflight"] = _release_testflight(raw.get("testflight"))
     lraw = raw.get("limits") or {}
     if not isinstance(lraw, dict):
         raise ConfigError("release.limits: must be a mapping")

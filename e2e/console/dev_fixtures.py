@@ -491,6 +491,27 @@ def make_builds(home, project="camipack"):
             (d / "steps" / (ph + ".log")).write_text("%s log for %s <script>x</script>\n" % (ph, rid))
         append(base.parent / "releases.ndjson", {"release": rid, "status": status})
         lock_down(d)
+    # A signed release that reached TestFlight, and a repair attach (no secrets in either).
+    for n, typ, extra in (
+            (4, "release", {"signed": True, "build_number": 2, "uploaded": True, "done": ["gate", "attach"],
+                            "asc": {"processing_state": "VALID", "compliance": "answered",
+                                    "groups": {"Internal": "auto (receives all builds)", "Friends": "attached"}}}),
+            (5, "attach", {"build_number": 2, "asc": {"processing_state": "VALID", "groups": {"Friends": "attached"}}})):
+        rid = "%s-rel-%d" % (project, n)
+        d = base / rid
+        write_json(d / "request.json", {"release": rid, "project": project, "type": typ, "version": "0.1.0",
+                                        "commit": "79907d4", "requested_by": "owner", "dry_run": False,
+                                        "no_upload": False})
+        rep = dict({"release": rid, "project": project, "type": typ, "status": "passed", "phase": "done",
+                    "commit": "79907d4", "version": "0.1.0" if typ == "release" else None, "signed": False,
+                    "dry_run": False, "finished": iso(now()), "gate": None, "steps": [], "failures": [],
+                    "artifacts": {}}, **extra)
+        write_json(d / "state.json", dict(rep, pid=1))
+        write_json(d / "report.json", rep)
+        (d / "steps").mkdir(exist_ok=True)
+        (d / "steps" / "upload.log").write_text("upload log for %s\n" % rid)
+        append(base.parent / "releases.ndjson", {"release": rid, "status": "passed"})
+        lock_down(d)
 
 
 def make(home):

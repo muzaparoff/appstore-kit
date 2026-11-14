@@ -167,7 +167,7 @@ class ReleaseConfig(unittest.TestCase):
         self.assertEqual(self.load(limits=None)["release"]["limits"]["build"], 2400)
 
     def test_unknown_keys_refused(self):
-        self.refused("unknown key", signing={"identity": "pin"})
+        self.refused("unknown key", bogus=1)
         self.refused("unknown key", limits={"build": "1m", "bogus": 1})
 
     def test_required_keys(self):

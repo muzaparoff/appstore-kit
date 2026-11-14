@@ -552,6 +552,22 @@ class ConsoleCase(unittest.TestCase):
         self.assertNotIn("<form method=\"post\"", text.split("<main")[1])
         self.assertIn("/projects/camipack/builds", self.req("/projects/camipack")[1].decode())
 
+    def test_builds_page_shows_release_columns(self):
+        self.with_release()
+        text = self.req("/projects/camipack/builds")[1].decode()
+        row = text[text.index("camipack-rel-4"):text.index("camipack-rel-3")]
+        for want in ("release", "VALID", "yes", ">2<", "Friends: attached", "Internal: auto",
+                     "/builds/camipack-rel-4/steps/upload.log"):
+            self.assertIn(want, row)
+        attach = text[text.index("camipack-rel-5"):text.index("camipack-rel-4")]
+        self.assertIn("attach", attach)
+        self.assertIn("Friends: attached", attach)
+        plain = text[text.index("camipack-rel-3"):text.index("camipack-rel-2")]
+        self.assertNotIn("VALID", plain)  # an unsigned build shows none of it
+        self.assertNotIn(">no<", row)
+        self.assertEqual(self.req("/builds/camipack-rel-4/steps/upload.log")[0], 200)
+        self.assertEqual(self.req("/builds/camipack-rel-4/steps/gate.log")[0], 404)
+
     def test_logs_are_plain_text_and_sandboxed(self):
         self.with_release()
         code, body, hdr = self.req("/builds/camipack-rel-1/steps/export.log")

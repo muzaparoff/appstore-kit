@@ -49,8 +49,9 @@ release:
   gate: [unit]             # suites that must pass on this commit
   limits: {build: 40m, upload: 20m, processing: 30m}
 ```
-Later keys (signing, testflight, trigger) arrive with their slices; unknown
-keys are refused today. An Xcode app (Camipack) uses `engine: xcode` with
+Added by the release slice: `signing: {identity: pin|<sha1>, profile}`,
+`asc_app_id`, `testflight: {groups: all|[names], uses_encryption: false}`;
+`trigger` comes later. Unknown keys are refused. An Xcode app (Camipack) uses `engine: xcode` with
 `export_options`, `build_number_offset`, profiles, cloudkit, site notes.
 
 Folder per build, separate from `runs/` on purpose (the bug board's checks
@@ -115,15 +116,51 @@ Distribution certificate and profile.
 |---|---|---|
 | 0 | Console Mac = certificate Mac | done |
 | 1 | Eldmark hand spike: export, archive, .ipa | `codesign -dv` shows team and Apple Distribution |
-| **2** | **config reads `release:`; `build` run type; Builds page (read-only). Fake-backend tests first** | **unit tests green; a real `build eldmark` leaves a report and an archive** |
-| 3 | `asc.py`: upload with the verdict rule, wait for processing | build 0.1.0 (1) VALID in App Store Connect |
-| 4 | attach run: compliance, groups | installable in TestFlight |
+| **2** | **config reads `release:`; `build` run type; Builds page (read-only). Fake-backend tests first** | **built; a real `build eldmark` left a report and an archive** |
+| **3** | **`asc.py`: signed build, validate, upload with the verdict rule, wait for processing (built, `bin/e2e release`; unit-tested on a fake Apple; a real `build --signed` and one real `altool --validate-app` proven; the real upload stays the owner's action)** | build 0.1.0 (1) VALID in App Store Connect (done by hand) |
+| **4** | **`attach` run and the compliance/attach phases of `release` (built, fake-tested; read-only proof against the real app)** | installable in TestFlight (by hand) |
 | 5 | Release and Retry buttons, owner only; Cloudflare Access | desktop start works; phone and outside Access refused |
 | 6 | `shipped` check on bug cards; Builds page links cards | a card shows its build number |
 | 7 | Ship 2 or 3 Eldmark builds; nightly backup | three TestFlight builds, no manual steps |
 | 8 | Rebuild-the-Mac note and restore test | reports readable from the copy |
 | 9 | Camipack: `engine: xcode`, profiles, CloudKit warn, notes, status | two builds; BabyLogly numbers keep rising |
 | 10 | BabyLogly (offset 20, CloudKit); retire old workflows after a month | same proof |
+
+## Release slice: choices made where the plan was open
+
+- **Owner only**: `release` and `attach` refuse any `--by` but `owner`, in the
+  CLI and in the library (`--via chat|console` is recorded). Agents may run
+  `build` and `build --signed`.
+- **Phase names**: gate, export, archive (signed), sign (ipa export + local
+  `codesign` check), validate, upload, processing, compliance, attach.
+- **Resume = a new record** (`resumed_from`) that carries `done`, the build
+  number and the file paths, not a rewrite of the old one: reports stay
+  write-once and `releases.ndjson` stays append-only and verifiable. Only the
+  latest release of a project can be resumed, so files cannot be gone stale.
+- **Build number**: `max(Apple's highest, build_number file) + 1`, applied to
+  the exported project (Info.plist where literal, plus `CURRENT_PROJECT_VERSION`
+  and `MARKETING_VERSION` on the archive command), checked in the archive's
+  own Info.plist. Not committed to the app repo. The counter file is written
+  when an upload is attempted, not by `build --signed` or `--no-upload`.
+- **`build --signed` and Apple**: it reads the app's builds (GET, enforced by a
+  read-only client) to pick the number; without a settings file it uses the
+  counter. It never writes to Apple.
+- **Identity**: `pin` = the single valid Apple Distribution identity for the
+  team; several -> refuse and ask for a hash. The hash is held in memory only.
+- **Locks**: `signing.lock`, taken before `build.lock`; build slot released
+  after sign, signing slot after upload.
+- **altool key**: found through `API_PRIVATE_KEYS_DIR` pointing at the key's
+  own folder; nothing copied.
+- **"Passed"** for a release also needs `internalBuildState` READY_FOR_BETA_TESTING
+  (internal group) and, per group that needed a call, that the group lists the build.
+- **Open, unproven**: whether the launchd console service can sign (below).
+
+Unproven: signing under the launchd service. The hand spike and the real
+`build --signed` ran from a terminal session; the first run needed an
+"Always Allow" click on the login keychain. A launchd job may not reach the
+login keychain the same way (session type, `security unlock-keychain`,
+partition list). Prove it with a real `build --signed --detach` started by the
+service before step 5 (buttons).
 
 Waits: Camipack and BabyLogly, polling, commit status, notes, resend-invite,
 store listing and review workflows. New console strings stay English until

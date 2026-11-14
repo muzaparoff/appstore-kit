@@ -68,6 +68,13 @@ def build_lock():
     return Lock(os.path.join(store.engine_dir(), "build.lock"))
 
 
+def signing_lock():
+    """One signing and upload at a time, across all projects (two overlapping
+    releases once broke each other's signing, 2026-08-12). A flock: a crashed
+    holder lets go at once, nothing to clean."""
+    return Lock(os.path.join(store.engine_dir(), "signing.lock"))
+
+
 def sim_lock(k):
     return Lock(os.path.join(store.engine_dir(), "sim-%d.lock" % k))
 

@@ -351,16 +351,25 @@ def builds_page(ctx, name):
     for b in data.list_builds(name):
         logs = ['<a href="/runs/%s/report">gate</a>' % u(b["gate_run"])] if b.get("gate_run") else []
         logs += ['<a href="/builds/%s/steps/%s.log">%s</a>' % (u(b["release"]), u(ph), h(ph)) for ph in b["logs"]]
-        rows.append("<tr><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            h(b["release"]), " " + pill("dry run") if b["dry_run"] else "", build_status_pill(b),
-            h(b["phase"] or ""), h(b["commit"] or "–"), h(b["version"] or "–"),
-            "yes" if b["signed"] else "no", " · ".join(logs) or '<span class="muted">–</span>'))
+        kind = {"release": " " + pill("release"), "attach": " " + pill("attach")}.get(b.get("type"), "")
+        if b.get("type") == "release" and b.get("no_upload"):
+            kind += " " + pill("not uploaded")
+        groups = "; ".join("%s: %s" % kv for kv in sorted((b.get("groups") or {}).items()))
+        apple = h(b["asc_state"] or "–") + ('<div class="muted small">%s</div>' % h(groups) if groups else "")
+        rows.append("<tr><td>%s%s%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                    "<td>%s</td><td>%s</td></tr>" % (
+                        h(b["release"]), kind, " " + pill("dry run") if b["dry_run"] else "", build_status_pill(b),
+                        h(b["phase"] or ""), h(b["commit"] or "–"), h(b["version"] or "–"),
+                        h(b["build_number"] if b.get("build_number") is not None else "–"),
+                        "yes" if b["signed"] else "no", apple,
+                        " · ".join(logs) or '<span class="muted">–</span>'))
     body = ('<div class="mh"><h3>%s%s builds</h3><a class="b sec" href="/projects/%s">Project</a></div>'
             '<div class="tbl"><table><tr><th>Build</th><th>Status</th><th>Phase</th><th>Commit</th>'
-            '<th>Version</th><th>Signed</th><th>Logs</th></tr>%s</table></div>'
-            '<p class="muted small">Unsigned builds only: gate, export, archive. Nothing is uploaded.</p>') % (
+            '<th>Version</th><th>Number</th><th>Signed</th><th>App Store Connect</th><th>Logs</th></tr>%s</table></div>'
+            '<p class="muted small">Read-only. Releases are started by the owner from the command line; '
+            'this page has no start button.</p>') % (
         icon(name), h(name), u(name),
-        "".join(rows) or '<tr><td colspan="7" class="muted">No builds yet.</td></tr>')
+        "".join(rows) or '<tr><td colspan="9" class="muted">No builds yet.</td></tr>')
     return layout(ctx, "%s builds" % name, body, "p:" + name, {"page": "builds"})
 
 

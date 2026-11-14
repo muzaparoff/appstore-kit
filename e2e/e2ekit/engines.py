@@ -94,8 +94,26 @@ class RealBackend(object):
             env["API_PRIVATE_KEYS_DIR"] = key_dir
         return proc.run(cmd, timeout=timeout, log_path=log_path, env=env, keep_out=False)
 
+    def unlock_signing(self):
+        """Unlock the signing keychain named in the release settings, so that
+        codesign never asks a human (SIGNING_KEYCHAIN, SIGNING_KEYCHAIN_PASSWORD;
+        both optional). The command goes in on stdin: the password must not
+        show in the process list."""
+        try:
+            with open(asc.env_path()) as f:
+                vals = asc.parse_env(f.read())
+        except OSError:
+            return
+        path, pw = vals.get("SIGNING_KEYCHAIN"), vals.get("SIGNING_KEYCHAIN_PASSWORD")
+        if not path or not pw:
+            return
+        asc.SCRUB.add(pw)
+        subprocess.run(["security", "-i"], input='unlock-keychain -p %s "%s"\n' % (pw, os.path.expanduser(path)),
+                       capture_output=True, text=True, timeout=60)
+
     def identities(self, team):
         """[(sha1, name)] of valid code-signing identities, one row per hash."""
+        self.unlock_signing()  # every signing phase asks for the identity first
         out = proc.run(["security", "find-identity", "-v", "-p", "codesigning"], timeout=60).out
         seen, rows = set(), []
         for m in re.finditer(r'^\s*\d+\) ([0-9A-F]{40}) "(.*)"', out, re.M):

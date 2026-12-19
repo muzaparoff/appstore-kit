@@ -7,13 +7,16 @@ scheduler never knows which one it drives.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
-from . import build, machine, proc, sims
+from . import asc, build, machine, proc, sims
 
 MAESTRO_HOME = os.path.expanduser("~/.maestro/bin")
 CRASH_RE = re.compile(r"crash", re.I)
+GODOT_FALLBACK = "/opt/homebrew/bin/godot"  # launchd has no Homebrew PATH
+NODE_FALLBACK = "/opt/homebrew/bin/node"
 
 
 def java_home():
@@ -70,6 +73,59 @@ class RealBackend(object):
     def build(self, app, run_dir, timeout, on_line=None):
         return build.build(app, os.path.join(run_dir, "build.log"), timeout, on_line)
 
+    def release_step(self, phase, cmd, log_path, timeout, cwd, outputs):
+        """One external step of a build (godot export, xcodebuild archive).
+        `outputs` is for the dry-run twin only."""
+        return proc.run(cmd, timeout=timeout, log_path=log_path, cwd=cwd, keep_out=False)
+
+    # --- Apple side ---------------------------------------------------------
+
+    def asc(self):
+        return asc.Client(asc.load_settings())
+
+    def altool(self, kind, ipa, log_path, timeout):
+        """`xcrun altool --validate-app|--upload-app`. Output goes to the log
+        (scrubbed later by the caller); altool finds the key by its id."""
+        s = asc.load_settings()
+        flag = "--upload-app" if kind == "upload" else "--validate-app"
+        cmd = ["xcrun", "altool", flag, "-f", ipa, "-t", "ios", "--apiKey", s.key_id, "--apiIssuer", s.issuer_id]
+        env = dict(os.environ)
+        key_dir = asc.altool_key_dir(s)
+        if key_dir:
+            env["API_PRIVATE_KEYS_DIR"] = key_dir
+        return proc.run(cmd, timeout=timeout, log_path=log_path, env=env, keep_out=False)
+
+    def unlock_signing(self):
+        """Unlock the signing keychain named in the release settings, so that
+        codesign never asks a human (SIGNING_KEYCHAIN, SIGNING_KEYCHAIN_PASSWORD;
+        both optional). The command goes in on stdin: the password must not
+        show in the process list."""
+        try:
+            with open(asc.env_path()) as f:
+                vals = asc.parse_env(f.read())
+        except OSError:
+            return
+        path, pw = vals.get("SIGNING_KEYCHAIN"), vals.get("SIGNING_KEYCHAIN_PASSWORD")
+        if not path or not pw:
+            return
+        asc.SCRUB.add(pw)
+        subprocess.run(["security", "-i"], input='unlock-keychain -p %s "%s"\n' % (pw, os.path.expanduser(path)),
+                       capture_output=True, text=True, timeout=60)
+
+    def identities(self, team):
+        """[(sha1, name)] of valid code-signing identities, one row per hash."""
+        self.unlock_signing()  # every signing phase asks for the identity first
+        out = proc.run(["security", "find-identity", "-v", "-p", "codesigning"], timeout=60).out
+        seen, rows = set(), []
+        for m in re.finditer(r'^\s*\d+\) ([0-9A-F]{40}) "(.*)"', out, re.M):
+            if m.group(1) not in seen:
+                seen.add(m.group(1))
+                rows.append((m.group(1), m.group(2)))
+        return rows
+
+    def codesign(self, app_path, bundle_id, team):
+        return proc.run(["codesign", "-dv", "--verbose=2", app_path], timeout=120).out
+
     def prepare_golden(self, app):
         return sims.ensure_golden(app["device"], app["runtime"])
 
@@ -96,7 +152,14 @@ class RealBackend(object):
     def kill_all(self):
         proc.kill_all()
 
+    def rearm(self):
+        pass
+
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
+        if flow["engine"] == "godot":  # a plain subprocess: no simulator, video or screenshot
+            return self._godot(app, flow, outdir, timeout, on_step)
+        if flow["engine"] == "node":  # likewise; the flow may save its own screenshot.png
+            return self._node(app, flow, outdir, timeout, on_step)
         video = os.path.join(outdir, "video.mp4")
         rec = sims.record_video(udid, video)
         try:
@@ -111,6 +174,27 @@ class RealBackend(object):
         elif os.path.exists(video):
             os.unlink(video)  # passing videos are never looked at; save the disk
         return res
+
+    def _godot(self, app, flow, outdir, timeout, on_step):
+        """Passes on exit 0, fails on any other code, times out at the flow limit."""
+        exe = shutil.which("godot") or GODOT_FALLBACK
+        cmd = [exe, "--headless", "--path", app["repo"]]
+        if "script" in flow:
+            cmd += ["-s", flow["script"]]
+        else:
+            cmd += ["--fixed-fps", "60", flow["scene"]]
+        return _subprocess_flow("godot", cmd, app, outdir, timeout, on_step)
+
+    def _node(self, app, flow, outdir, timeout, on_step):
+        """`node <script>` in the repo; same pass/fail/timeout rules as godot."""
+        exe = shutil.which("node") or NODE_FALLBACK
+        path = os.environ.get("PATH", "")
+        if "/opt/homebrew/bin" not in path.split(os.pathsep):  # npx/npm inside flows
+            path = os.pathsep.join(p for p in (path, "/opt/homebrew/bin") if p)
+        # outdir is <run dir>/flows/<suite>/<name>; the run dir is named by the run id.
+        run_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(outdir))))
+        env = dict(os.environ, PATH=path, E2E_RUN_ID=run_id, E2E_FLOW=flow["id"], E2E_OUT=outdir)
+        return _subprocess_flow("node", [exe, flow["script"]], app, outdir, timeout, on_step, env)
 
     def _maestro(self, app, flow, udid, outdir, timeout, on_step, limits):
         if self._env is None:
@@ -188,3 +272,23 @@ class RealBackend(object):
             return []
         return ["%s: %s" % (f.get("testName", "?"), f.get("failureText", ""))
                 for f in data.get("testFailures", [])]
+
+
+def _subprocess_flow(tool, cmd, app, outdir, timeout, on_step, env=None):
+    """Passes on exit 0, fails on any other code, times out at the flow limit."""
+    def line(text):
+        if text.strip():
+            on_step(text.strip()[:200])
+
+    try:
+        r = proc.run(cmd, timeout=timeout, log_path=os.path.join(outdir, "log.txt"),
+                     on_line=line, cwd=app["repo"], env=env)
+    except OSError as e:
+        return {"status": "failed", "message": "cannot start %s: %s" % (tool, e), "crash": None}
+    if r.timed_out:
+        return {"status": "timeout", "message": "flow exceeded %ds" % timeout, "crash": None}
+    if r.code == 0:
+        return {"status": "passed", "message": None, "crash": None}
+    lines = [l.strip() for l in r.out.splitlines() if l.strip()]
+    msg = " | ".join(lines[-3:]) or "%s exited %s" % (tool, r.code)
+    return {"status": "failed", "message": msg[-500:], "crash": None}

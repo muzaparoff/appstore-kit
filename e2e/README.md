@@ -61,7 +61,7 @@ limits: {sims: 2, flow: 4m, suite: 25m, run: 90m, retries: 1}
 ```
 
 Each `*.yaml` in a Maestro suite's folder is one flow (`config.yaml` is
-skipped). A project with only `engine: godot` suites (`script:` or `flows:`, see CONTRACT.md) needs no Xcode, build or simulator. Each `tests:` entry is one XCUITest flow (`-only-testing`). Maestro
+skipped). A project with only `engine: godot` suites (`script:` or `flows:`, see CONTRACT.md) needs no Xcode, build or simulator. Same for a project of only `engine: node` suites (`kind: web`, each flow is `node <file>`). Each `tests:` entry is one XCUITest flow (`-only-testing`). Maestro
 flows also get `APP_ID` and `E2E_WAIT_MS`.
 
 `build`, `release` and `attach` are a release pipeline (`e2e/RELEASE-PLAN.md`).

@@ -144,6 +144,8 @@ class FakeBackend(object):
         if flow["engine"] == "godot":
             steps = ["godot --headless %s" % (flow.get("script") or flow.get("scene")),
                      "assert %s" % flow["id"]]
+        elif flow["engine"] == "node":
+            steps = ["node %s" % flow["script"], "assert %s" % flow["id"]]
         else:
             steps = ["launchApp %s" % app["bundle_id"], "tap id=%s.start" % flow["suite"],
                      "assertVisible id=%s.done" % flow["suite"]]
@@ -163,7 +165,7 @@ class FakeBackend(object):
         if self._stop.is_set():
             ok = False
         self._write(outdir, log, ok)
-        if not ok and flow["engine"] == "godot":
+        if not ok and flow["engine"] in ("godot", "node"):
             return {"status": "failed", "message": "dry-run: %s exited 1" % flow["id"], "crash": None}
         if not ok:
             self.screenshot(udid, os.path.join(outdir, "screenshot.png"))

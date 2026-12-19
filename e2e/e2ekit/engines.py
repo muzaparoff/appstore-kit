@@ -16,6 +16,7 @@ from . import asc, build, machine, proc, sims
 MAESTRO_HOME = os.path.expanduser("~/.maestro/bin")
 CRASH_RE = re.compile(r"crash", re.I)
 GODOT_FALLBACK = "/opt/homebrew/bin/godot"  # launchd has no Homebrew PATH
+NODE_FALLBACK = "/opt/homebrew/bin/node"
 
 
 def java_home():
@@ -157,6 +158,8 @@ class RealBackend(object):
     def run_flow(self, app, artifacts, flow, udid, outdir, timeout, attempt, on_step, limits):
         if flow["engine"] == "godot":  # a plain subprocess: no simulator, video or screenshot
             return self._godot(app, flow, outdir, timeout, on_step)
+        if flow["engine"] == "node":  # likewise; the flow may save its own screenshot.png
+            return self._node(app, flow, outdir, timeout, on_step)
         video = os.path.join(outdir, "video.mp4")
         rec = sims.record_video(udid, video)
         try:
@@ -180,23 +183,18 @@ class RealBackend(object):
             cmd += ["-s", flow["script"]]
         else:
             cmd += ["--fixed-fps", "60", flow["scene"]]
+        return _subprocess_flow("godot", cmd, app, outdir, timeout, on_step)
 
-        def line(text):
-            if text.strip():
-                on_step(text.strip()[:200])
-
-        try:
-            r = proc.run(cmd, timeout=timeout, log_path=os.path.join(outdir, "log.txt"),
-                         on_line=line, cwd=app["repo"])
-        except OSError as e:
-            return {"status": "failed", "message": "cannot start godot: %s" % e, "crash": None}
-        if r.timed_out:
-            return {"status": "timeout", "message": "flow exceeded %ds" % timeout, "crash": None}
-        if r.code == 0:
-            return {"status": "passed", "message": None, "crash": None}
-        lines = [l.strip() for l in r.out.splitlines() if l.strip()]
-        msg = " | ".join(lines[-3:]) or "godot exited %s" % r.code
-        return {"status": "failed", "message": msg[-500:], "crash": None}
+    def _node(self, app, flow, outdir, timeout, on_step):
+        """`node <script>` in the repo; same pass/fail/timeout rules as godot."""
+        exe = shutil.which("node") or NODE_FALLBACK
+        path = os.environ.get("PATH", "")
+        if "/opt/homebrew/bin" not in path.split(os.pathsep):  # npx/npm inside flows
+            path = os.pathsep.join(p for p in (path, "/opt/homebrew/bin") if p)
+        # outdir is <run dir>/flows/<suite>/<name>; the run dir is named by the run id.
+        run_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(outdir))))
+        env = dict(os.environ, PATH=path, E2E_RUN_ID=run_id, E2E_FLOW=flow["id"], E2E_OUT=outdir)
+        return _subprocess_flow("node", [exe, flow["script"]], app, outdir, timeout, on_step, env)
 
     def _maestro(self, app, flow, udid, outdir, timeout, on_step, limits):
         if self._env is None:
@@ -274,3 +272,23 @@ class RealBackend(object):
             return []
         return ["%s: %s" % (f.get("testName", "?"), f.get("failureText", ""))
                 for f in data.get("testFailures", [])]
+
+
+def _subprocess_flow(tool, cmd, app, outdir, timeout, on_step, env=None):
+    """Passes on exit 0, fails on any other code, times out at the flow limit."""
+    def line(text):
+        if text.strip():
+            on_step(text.strip()[:200])
+
+    try:
+        r = proc.run(cmd, timeout=timeout, log_path=os.path.join(outdir, "log.txt"),
+                     on_line=line, cwd=app["repo"], env=env)
+    except OSError as e:
+        return {"status": "failed", "message": "cannot start %s: %s" % (tool, e), "crash": None}
+    if r.timed_out:
+        return {"status": "timeout", "message": "flow exceeded %ds" % timeout, "crash": None}
+    if r.code == 0:
+        return {"status": "passed", "message": None, "crash": None}
+    lines = [l.strip() for l in r.out.splitlines() if l.strip()]
+    msg = " | ".join(lines[-3:]) or "%s exited %s" % (tool, r.code)
+    return {"status": "failed", "message": msg[-500:], "crash": None}

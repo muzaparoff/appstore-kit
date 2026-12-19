@@ -139,6 +139,29 @@ at a time; its state has `sims: []`. `--flow`, `--from` and `--dry-run`
 (outcomes by name, as below) work as usual. In a mixed project godot flows go
 through the same scheduler, on a simulator worker, without video.
 
+### Node (web) projects
+
+A project whose suites all use `engine: node` (a web app, e.g. SvelteKit +
+Workers) needs none of the Xcode fields either; it is `kind: web` (inferred
+when unset). Node suites cannot be mixed with other engines, and a web
+project takes no `release:` block.
+```yaml
+project: ochlus
+kind: web
+suites:
+  unit: {engine: node, script: e2e/unit.mjs, budget: 5m}   # one flow: unit/unit
+  web:  {engine: node, flows: e2e/flows, budget: 20m}       # one flow per *.mjs: web/<name>
+```
+`script:` runs as `node <script>`, `flows:` runs each `<dir>/<name>.mjs` as
+`node <dir>/<name>.mjs` (names: letters, digits, `_ . -`); cwd is the repo
+(or the `--from` folder). Node comes from PATH, else `/opt/homebrew/bin/node`;
+the child's PATH always includes `/opt/homebrew/bin` so `npx`/`npm` work
+under launchd. The child also gets `E2E_RUN_ID`, `E2E_FLOW` (flow id) and
+`E2E_OUT` (the flow's output folder); a `screenshot.png` the flow writes there
+is the failure screenshot in the report. Pass/fail/timeout, `log.txt`, the
+failure message, retries, limits, no build lock / no simulator, one flow at a
+time and `--dry-run` all work as for godot projects.
+
 Maestro flows get seams as env: `-e SEAM_RESET="-e2e.reset"` etc., and
 `APP_ID=<bundle_id>`.
 

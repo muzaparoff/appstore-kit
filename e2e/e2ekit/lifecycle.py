@@ -12,7 +12,7 @@ import traceback
 from . import config, locks, store
 from .scheduler import FAILED, Scheduler
 
-DEFAULT_FLOW_S = {"maestro": 40, "xcuitest": 60, "godot": 60}
+DEFAULT_FLOW_S = {"maestro": 40, "xcuitest": 60, "godot": 60, "node": 60}
 DEFAULT_BUILD_S = 180
 
 
@@ -51,7 +51,7 @@ def estimate(app, suites, only=None):
                 continue
             total += known.get(f["id"]) or DEFAULT_FLOW_S[f["engine"]]
             flows += 1
-    if not app["needs_xcode"]:  # godot only: no build, no simulators, one flow at a time
+    if not app["needs_xcode"]:  # godot/node only: no build, no simulators, one flow at a time
         return {"estimate_s": min(int(total), app["limits"]["run"]), "flows": flows, "sims": 1,
                 "build_s": 0}
     sims = app["limits"]["sims"]
@@ -244,7 +244,7 @@ class Run(object):
             self.event("log", text="retention removed %d item(s) from earlier runs" % removed)
 
         if not self.app["needs_xcode"]:
-            # Godot flows are plain subprocesses: no build lock, no simulator. One
+            # Godot and node flows are plain subprocesses: no build lock, no simulator. One
             # pseudo-worker runs them one at a time.
             ticker.start()
             self.phase("running", "running flows")

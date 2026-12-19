@@ -40,8 +40,9 @@ SHA1_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 ASC_APP_RE = re.compile(r"^\d{5,15}$")
 TEAM_RE = re.compile(r"^[A-Z0-9]{10}$")
 SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$")
-ENGINES = ("maestro", "xcuitest", "godot")
-KINDS = ("ios", "godot")
+ENGINES = ("maestro", "xcuitest", "godot", "node")
+KINDS = ("ios", "godot", "web")
+NO_XCODE = ("godot", "node")  # engines that are plain subprocesses
 # simctl privacy services an app.yml may grant; anything else is a typo.
 PERMISSIONS = (
     "all", "calendar", "contacts-limited", "contacts", "location",
@@ -262,11 +263,16 @@ def validate_app(data, repo):
     if kind and kind not in KINDS:
         raise ConfigError("app.yml: kind must be one of %s" % ", ".join(KINDS))
     # Xcode, a bundle id and a simulator are needed only when some suite is not a
-    # godot suite. A project of godot suites alone has none of them.
-    needs_xcode = any(isinstance(s, dict) and s.get("engine") != "godot"
-                      for s in data["suites"].values())
-    if kind == "godot" and needs_xcode:
+    # godot or node suite. A project of godot (or node) suites alone has none of them.
+    engines = {s.get("engine") for s in data["suites"].values() if isinstance(s, dict)}
+    needs_xcode = bool(engines - set(NO_XCODE))
+    if kind == "godot" and engines - {"godot"}:
         raise ConfigError("app.yml: kind godot takes only suites with engine: godot")
+    if kind == "web" and engines - {"node"}:
+        raise ConfigError("app.yml: kind web takes only suites with engine: node")
+    if "node" in engines and engines - {"node"}:
+        raise ConfigError("app.yml: node suites cannot be mixed with other engines")
+    kind = kind or ("ios" if needs_xcode else "web" if "node" in engines else "godot")
     device = None
     if needs_xcode:
         for key in ("scheme", "bundle_id", "device"):
@@ -307,6 +313,11 @@ def validate_app(data, repo):
                 raise ConfigError("suite %s: godot needs exactly one of script: <file.gd> "
                                   "or flows: <dir of .tscn scenes>" % name)
             suite["script" if s.get("script") else "flows"] = str(s.get("script") or s["flows"])
+        elif s["engine"] == "node":
+            if bool(s.get("script")) == bool(s.get("flows")):
+                raise ConfigError("suite %s: node needs exactly one of script: <file> "
+                                  "or flows: <dir of .mjs files>" % name)
+            suite["script" if s.get("script") else "flows"] = str(s.get("script") or s["flows"])
         else:
             suite["tests"] = _xcuitest_tests(s.get("tests") or [], name)
             if not suite["tests"]:
@@ -319,12 +330,14 @@ def validate_app(data, repo):
         suite["budget"] = max(1, budget)
         suites[name] = suite
 
-    release = validate_release(data.get("release"), suites, kind or ("ios" if needs_xcode else "godot"), hits)
+    if kind == "web" and data.get("release") is not None:
+        raise ConfigError("release: not supported for kind web")
+    release = validate_release(data.get("release"), suites, kind, hits)
 
     return {
         "project": project,
         "repo": os.path.abspath(repo),
-        "kind": kind or ("ios" if needs_xcode else "godot"),
+        "kind": kind,
         "needs_xcode": needs_xcode,
         "xcodeproj": data.get("xcodeproj"),
         "workspace": data.get("workspace"),
@@ -404,6 +417,26 @@ def list_flows(app, suite_name):
                 flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
                               "engine": "godot",
                               "scene": "res://%s/%s" % (suite["flows"].strip("/"), fn)})
+    elif suite["engine"] == "node":
+        if "script" in suite:
+            stem = os.path.splitext(os.path.basename(suite["script"]))[0]
+            if not os.path.isfile(os.path.join(app["repo"], suite["script"])):
+                raise ConfigError("suite %s: no script %s" % (suite_name, suite["script"]))
+            flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
+                          "engine": "node", "script": suite["script"]})
+        else:
+            root = os.path.join(app["repo"], suite["flows"])
+            if not os.path.isdir(root):
+                raise ConfigError("suite %s: no flows dir %s" % (suite_name, root))
+            for fn in sorted(os.listdir(root)):
+                stem, ext = os.path.splitext(fn)
+                if ext != ".mjs":
+                    continue
+                if not re.match(r"^[A-Za-z0-9_.-]+$", stem):
+                    raise ConfigError("suite %s: flow name %r: use letters, digits, _ . -" % (suite_name, fn))
+                flows.append({"id": "%s/%s" % (suite_name, stem), "suite": suite_name,
+                              "engine": "node",
+                              "script": "%s/%s" % (suite["flows"].strip("/"), fn)})
     else:
         for t in suite["tests"]:
             flows.append({"id": "%s/%s" % (suite_name, t["name"]), "suite": suite_name,
